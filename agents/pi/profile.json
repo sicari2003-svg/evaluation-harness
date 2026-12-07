@@ -1,0 +1,6 @@
+{
+  "versions": { "pi": "1.5.0", "adapter": "0.1.0", "acp-sdk": "2.12.1" },
+  "start": ["node", "--disable-warning=ExperimentalWarning", "/opt/evalh/pi-acp/adapter.ts"],
+  "paths": { "workspace": "/workspace", "session": "/sessions" },
+  "auth": { "path": "/home/node/.pi/agent/auth.json" }
+}

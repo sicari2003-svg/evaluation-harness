@@ -1,0 +1,8 @@
+{
+  "name": "evalh-pi-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ACP adapter for Pi, used inside evalh's Pi image.",
+  "dependencies": { "@agentclientprotocol/sdk": "2.12.1" }
+}
