@@ -1,0 +1,66 @@
+{
+  "version": {
+    "agent": "1.8.0",
+    "adapter": "0.1.0",
+    "acp-sdk": "2.12.1"
+  },
+  "package": "npm:@earendil-works/pi-coding-agent",
+  "acp": {
+    "native": false,
+    "start": [
+      "node",
+      "--disable-warning=ExperimentalWarning",
+      "/opt/evalh/pi-acp/adapter.ts"
+    ]
+  },
+  "container": {
+    "entrypoint": "start",
+    "user": "node",
+    "run_as_host_user": {
+      "docker_user": true
+    },
+    "home": "/home/node/.pi/agent",
+    "workspace": "/workspace"
+  },
+  "transcript": {
+    "paths": [
+      "sessions/"
+    ],
+    "format": "JSONL, one entry per line, one file per session: sessions/--<cwd>--/<timestamp>_<id>.jsonl (docs/session-format.md)"
+  },
+  "keys": {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "google": "GEMINI_API_KEY",
+    "xai": "XAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "typesafe": "TYPESAFE_API_KEY"
+  },
+  "keys_overridden_by": [
+    "auth.json: a stored credential for the same provider wins over the environment"
+  ],
+  "oauth": {
+    "file": "auth.json",
+    "store_format": true
+  },
+  "model": {
+    "acp": true,
+    "file": "settings.json",
+    "set": {
+      "defaultProvider": "{provider}",
+      "defaultModel": "{model}"
+    }
+  },
+  "notes": [
+    "Docs: the npm package's docs/ folder, version 1.8.0 (configuration.md, providers.md, settings.md, sessions.md, environment-variables.md, subscriptions.md).",
+    "Pi has no ACP mode: agents/pi/adapter drives `pi --mode rpc`.",
+    "The adapter was written and checked against Pi 1.5.0's RPC mode. Pi 1.8.0's RPC docs change three things: shutdown waits for pending work (and SIGTERM/SIGHUP also shut down cleanly), truncated bash output can report `fullOutputError`, and get_last_assistant_text skips tool-only or failed messages. The adapter is untested on 1.8.0.",
+    "Pi is built on pi-ai, so its auth.json is in the same format as the evalh login store: any provider's login is copied as is.",
+    "Sessions go to <home>/sessions/ by default. The current Dockerfile moves them to /sessions with PI_SESSION_DIR; with a home copy that is no longer needed.",
+    "Pi's container user (node) happens to be UID 1000, the same as a typical host user. Running with --user <host uid> makes that hold on every machine.",
+    "ChatGPT plans have two logins in Pi 1.8: `openai` (OpenAI API models, its own client ID per installation) and `openai-codex` (Codex models, the client ID Hermes also uses). Only `openai-codex` can be shared with Hermes."
+  ]
+}

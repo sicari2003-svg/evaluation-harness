@@ -6,7 +6,7 @@
 FROM node:24-bookworm-slim
 
 # Pinned, so an upstream release can't silently change results. Keep profile.json in step.
-ARG PI_VERSION=1.5.0
+ARG PI_VERSION=1.8.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \

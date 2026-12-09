@@ -71,10 +71,14 @@ function parse(args: string[], options: Record<string, { type: "string" | "boole
 
 const print = (value: unknown, json: unknown, text: () => string) => console.log(json === true ? JSON.stringify(value, null, 2) : text());
 
-function readInput(path: string | boolean | undefined): string {
+/** The --input file, or else everything piped in. Stdin is read as a stream: readFileSync(0) fails with
+ * EAGAIN on a pipe whose writer hasn't finished (any input larger than the pipe's buffer). */
+async function readInput(path: string | boolean | undefined): Promise<string> {
   if (typeof path === "string") return readFileSync(path, "utf8");
   if (process.stdin.isTTY) throw new Error("Give --input <file>, or pipe the input in");
-  return readFileSync(0, "utf8");
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function terminalIO(): IO {
@@ -393,7 +397,7 @@ async function cmdLlm(config: Config, args: string[]) {
   const { values } = parse(args, { model: { type: "string" }, system: { type: "string" }, input: { type: "string" }, reasoning: { type: "string" } });
   if (!values.model || values.system === undefined) throw new Error("Usage: evalh llm --model <provider/model> --system <text|file> [--input <file>]");
   const system = existsSync(String(values.system)) ? readFileSync(String(values.system), "utf8") : String(values.system);
-  const result = await llm(makeModels(config), String(values.model), system, readInput(values.input), values.reasoning as string | undefined);
+  const result = await llm(makeModels(config), String(values.model), system, await readInput(values.input), values.reasoning as string | undefined);
   print(result, values.json, () => result.text);
 }
 
@@ -401,7 +405,7 @@ async function cmdDecide(config: Config, args: string[]) {
   const { values } = parse(args, { model: { type: "string" }, questions: { type: "string" }, input: { type: "string" } });
   if (!values.model || !values.questions) throw new Error("Usage: evalh decide --model <provider/model> --questions <file> [--input <file>]");
   const questions = JSON.parse(readFileSync(String(values.questions), "utf8"));
-  const raw = readInput(values.input);
+  const raw = await readInput(values.input);
   let state: unknown;
   try {
     state = JSON.parse(raw);

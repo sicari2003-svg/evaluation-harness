@@ -1,0 +1,68 @@
+{
+  "version": { "agent": "TODO: X.Y.Z image tag (not in the docs; main reports 0.0.0)" },
+  "image": "nousresearch/hermes-agent",
+
+  "acp": {
+    "native": true,
+    "start": ["acp"]
+  },
+
+  "container": {
+    "entrypoint": "image",
+    "user": "hermes (UID 10000)",
+    "run_as_host_user": { "env": { "HERMES_UID": "{uid}", "HERMES_GID": "{gid}" } },
+    "home": "/opt/data",
+    "workspace": "/workspace"
+  },
+
+  "transcript": {
+    "paths": ["state.db", "state.db-wal", "state.db-shm"],
+    "format": "SQLite: session metadata, model, system prompt snapshot and full message history (role, content, tool calls, tool results). `hermes sessions export --format jsonl` converts it."
+  },
+
+  "keys": {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "google": "GOOGLE_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "minimax": "MINIMAX_API_KEY"
+  },
+  "keys_overridden_by": [".env: Hermes loads <home>/.env over the process environment"],
+
+  "oauth": {
+    "file": "auth.json",
+    "providers": {
+      "openai-codex": {
+        "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+        "access": "providers.openai-codex.tokens.access_token",
+        "refresh": "providers.openai-codex.tokens.refresh_token",
+        "expires": null,
+        "set": { "providers.openai-codex.auth_mode": "chatgpt" }
+      }
+    }
+  },
+
+  "model": {
+    "acp": false,
+    "file": "config.yaml",
+    "set": { "model.provider": "{provider}", "model.default": "{model}" },
+    "providers": {
+      "openai": "openai-api",
+      "openai-codex": "openai-codex",
+      "anthropic": "anthropic",
+      "openrouter": "openrouter",
+      "xai": "x-ai"
+    }
+  },
+
+  "notes": [
+    "Docs: website/docs in the Hermes repo (user-guide/features/acp.md, docker.md, configuration.md, configuring-models.md, sessions.md, which-file-does-what.md, reference/environment-variables.md).",
+    "Keep the image entrypoint: the docs say not to bypass s6 /init. The start command is passed as arguments (`acp`).",
+    "`hermes acp` is a viewer: the agent runs in a gateway daemon that Hermes starts on demand inside the container. The daemon inherits the environment, so API keys passed as variables reach it.",
+    "ACP sessions use the `hermes-acp` toolset, not your production one. To match production, set `platform_toolsets.acp` in the template's config.yaml.",
+    "Model over ACP: Hermes offers it through the removed `session/set_model` method, not a config option, so evalh sets it in config.yaml.",
+    "OAuth: only OpenAI Codex is mapped (from source code; the docs don't describe auth.json). Hermes also keeps a `credential_pool` section; whether it seeds itself from the tokens above is unchecked.",
+    "ACP permission requests go to the client; evalh approves them, so `approvals.mode` doesn't block a run."
+  ]
+}

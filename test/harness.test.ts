@@ -117,3 +117,18 @@ test("key files: bare key or NAME=value", async () => {
   assert.equal(keyFromFile("OPENAI_API_KEY=abc123\n"), "abc123");
   assert.equal(keyFromFile('export KEY="abc123"'), "abc123");
 });
+
+test("evalh llm reads large piped input (no model call: the model doesn't exist)", async () => {
+  const { spawn } = await import("node:child_process");
+  const bin = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "bin", "evalh");
+  const child = spawn(bin, ["llm", "--model", "openai/no-such-model", "--system", "x"], { stdio: ["pipe", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  for (let i = 0; i < 20; i++) {
+    child.stdin.write("x".repeat(100_000));
+    await new Promise((done) => setTimeout(done, 10));
+  }
+  child.stdin.end();
+  await new Promise((done) => child.on("close", done));
+  assert.match(stderr, /no model "openai\/no-such-model"/);
+});
