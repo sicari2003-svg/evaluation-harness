@@ -3,12 +3,12 @@
 import { spawn } from "node:child_process";
 import { appendFileSync, copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { Agent, modelOption, optionValues } from "./acp.ts";
-import { buildImage, dockerRunArgs, exec, exportExecArgs, exportRunArgs, hasLocalDockerfile, loadProfile, REPO, type Profile } from "./agent.ts";
+import { dockerHost, hasLocalDockerfile, loadProfile, REPO } from "./agent.ts";
 import { keyVariable, localAgentDir, type Config } from "./config.ts";
 import { loadEvaluation } from "./evaluation.ts";
 import { askGuide, guideInstructions, type Exchange } from "./guide.ts";
-import { planLogins, prepareHome, type AgentHome } from "./home.ts";
+import { planLogins } from "./home.ts";
+import { AgentRuntime, type AgentHost } from "./runtime.ts";
 import { checkModel, makeModels } from "./models.ts";
 import { beginGrading, endGrading, queueRun, RunControl, runState, type Asker } from "./control.ts";
 import { newRunDir, readRun, runRef, writeJson, type RunRecord } from "./runs.ts";
@@ -26,7 +26,12 @@ export type RunOptions = {
   label?: string;
   grade: boolean;
   index?: number;
+  /** Where agent profiles are loaded from (default: the repo's agents/). */
+  profiles?: string;
 };
+
+/** How executeRun starts the agent: Docker and the repo's profiles unless given. */
+export type RunWith = { host?: AgentHost; profiles?: string };
 
 /** How a run talks to whoever is watching: the terminal, or (detached) log.txt and evalh answer. */
 export type IO = {
@@ -39,7 +44,7 @@ export type IO = {
 export async function prepareRun(config: Config, options: RunOptions): Promise<string> {
   const { evaluation, problems } = loadEvaluation(config.home, options.evaluation);
   if (!evaluation) throw new Error(`${options.evaluation}: ${problems.join("; ")}`);
-  const profile = loadProfile(options.agent ?? evaluation.agent);
+  const profile = loadProfile(options.agent ?? evaluation.agent, options.profiles);
   const human = options.human || !evaluation.guide;
   let user: RunRecord["user"] = { kind: "human" };
   if (!human) {
@@ -97,46 +102,43 @@ function containerName(dir: string) {
 }
 
 /** Run the conversation and the graders. Used by the foreground run and by detached workers. */
-export async function executeRun(config: Config, dir: string, io: IO, test?: { agentCommand: [string, string[]] }): Promise<void> {
+export async function executeRun(config: Config, dir: string, io: IO, using: RunWith = {}): Promise<void> {
   const record = readRun(dir);
-  const profile = loadProfile(record.agent.name);
+  const profile = loadProfile(record.agent.name, using.profiles);
   const log = runLog(dir);
   const say = logged(log, io);
   const control = new RunControl(dir, io.ask);
   control.claim();
   control.set({ state: "building" });
 
-  const container = containerName(dir);
-  let agent: Agent | undefined;
-  let home: AgentHome | undefined;
-  let image = "";
-  // A stop (evalh stop, Ctrl-C) removes the agent's container, which ends a turn in progress; a
-  // question waiting for an answer gets stop from run control.
+  const runtime = new AgentRuntime({
+    config,
+    profile,
+    model: record.model,
+    name: containerName(dir),
+    holder: runRef(dir),
+    workspace: join(dir, "workspace"),
+    sessionDir: join(dir, "agent-session"),
+    events: join(dir, "events.jsonl"),
+    log: (text) => log(text),
+    notify: say,
+    onWait: (held) => {
+      control.set({ state: "waiting", reason: `the OAuth login is in use by ${held.note}` });
+      say(`Waiting for ${held.note} to finish (it uses the same OAuth login)`);
+    },
+    host: using.host ?? dockerHost(config),
+  });
+  // A stop (evalh stop, Ctrl-C) stops the agent, which ends a turn in progress; a question waiting
+  // for an answer gets stop from run control.
   const stopping = () => control.stopRequested.aborted;
   control.stopRequested.addEventListener("abort", () => {
     say("Stopping: evalh stop or Ctrl-C");
-    exec("docker", ["rm", "-f", container]).catch(() => {});
+    runtime.stop();
   });
 
   let ended: "done" | "stopped" | "error" = "error";
   let reason = "";
   try {
-    const built = test ? { image: "test", id: "test" } : await buildImage(config, profile, (text) => log(`docker: ${text.trim()}`));
-    image = built.image;
-    const id = built.id;
-    record.agent.image = image;
-    record.agent.image_id = id;
-    writeJson(join(dir, "run.json"), record);
-
-    // The agent's home copy, with its logins and model. Waits while another run holds the OAuth login.
-    const missing = planLogins(config, profile, record.model).missing;
-    if (missing) say(`Note: ${missing}. Starting anyway, in case the agent has a login of its own.`);
-    home = await prepareHome(config, profile, record.model, runRef(dir), (held) => {
-      control.set({ state: "waiting", reason: `the OAuth login is in use by ${held.note}` });
-      say(`Waiting for ${held.note} to finish (it uses the same OAuth login)`);
-    });
-    if (stopping()) throw new StopError();
-
     const opening = readFileSync(join(dir, "settings", "prompt.md"), "utf8").trim();
     const guide =
       record.user.kind === "guide"
@@ -148,28 +150,19 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
         : undefined;
     if (guide) writeFileSync(join(dir, "settings", "guide-instructions.md"), guide.instructions);
 
+    let started;
+    try {
+      started = await runtime.start();
+    } catch (error) {
+      if (stopping()) throw new StopError();
+      throw error;
+    }
+    record.agent.image = started.image;
+    record.agent.image_id = started.imageId;
+    record.capabilities = started.capabilities;
+    writeJson(join(dir, "run.json"), record);
     control.set({ state: "running", reason: undefined });
     say(`Run ${runRef(dir)}: ${record.eval} with ${profile.name}${record.model ? ` (${record.model})` : ""}, user: ${guide ? `guide ${guide.model}` : "you"}`);
-    const [command, args] = test?.agentCommand ?? ["docker", dockerRunArgs(profile, image, container, { workspace: join(dir, "workspace"), home: home.dir, env: Object.keys(home.env) })];
-    agent = new Agent(command, args, {
-      env: home.env,
-      events: join(dir, "events.jsonl"),
-      stderr: (text) => log(`agent: ${text.trimEnd()}`),
-    });
-    const init = await agent.initialize();
-    record.capabilities = { protocolVersion: init.protocolVersion, agentInfo: init.agentInfo, agentCapabilities: init.agentCapabilities };
-    writeJson(join(dir, "run.json"), record);
-    const session = await agent.newSession(profile.container.workspace);
-    home.markStarted();
-    if (record.model) {
-      // Over ACP when the agent offers it (this also checks the model exists). With the model already
-      // in the config file, a model the agent doesn't list over ACP is only noted.
-      const option = modelOption(session.configOptions);
-      const value = home.acpModel!;
-      if (option && (!home.modelInFile || optionValues(option).includes(value))) await agent.setModel(session.sessionId, session.configOptions, value);
-      else if (option) say(`Note: ${profile.name} doesn't list ${value} over ACP (current: ${option.currentValue}); the model is set in its config file.`);
-      else if (!home.modelInFile) throw new Error(`agent ${profile.name} offers no model choice over ACP and its profile has no "model" config rule, so it can't run with model ${record.model}`);
-    }
 
     const history: Exchange[] = [];
     let message = opening;
@@ -179,7 +172,7 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
       control.set({ state: "running", turn });
       let result;
       try {
-        result = await agent.turn(session.sessionId, message, (update) => {
+        result = await runtime.turn(message, (update) => {
           if (update.sessionUpdate === "tool_call") say(`   · ${update.title}`);
         });
       } catch (error) {
@@ -243,22 +236,13 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
       reason = (error as Error).message;
     }
   } finally {
-    // The agent's own export of the transcript: from its container while it still runs, else from
-    // the saved home in a new container once the agent's is removed (crash, stop, Ctrl-C).
-    const exporting = agent && home && profile.transcript.export && !test ? await exportLive(profile, container) : undefined;
-    // Stop the agent first, so nothing it started changes its files while they're graded.
-    await agent?.close().catch(() => {});
-    await exec("docker", ["rm", "-f", container]).catch(() => {});
-    if (exporting) {
-      const result = "text" in exporting ? exporting : await exportSaved(profile, image, container, home!.dir, exporting.problem);
-      if ("text" in result) {
-        mkdirSync(join(dir, "agent-session"), { recursive: true });
-        writeFileSync(join(dir, "agent-session", "transcript.jsonl"), result.text ? result.text + "\n" : "");
-        say(`Transcript exported ${result.from} (agent-session/transcript.jsonl, ${result.text ? result.text.split("\n").length : 0} lines)`);
-      } else say(`Transcript not exported: ${result.problem}. The agent's own files are kept in agent-session/.`);
-    }
-    // Keep the transcript, save a refreshed OAuth login back to the store, delete the home copy.
-    for (const note of (await home?.finish(join(dir, "agent-session")).catch((error) => [`agent home cleanup failed: ${error.message}`])) ?? []) say(note);
+    // The transcript, from the running agent or else its saved home; then the agent is stopped and
+    // its home cleaned up.
+    const report = await runtime.end();
+    const transcript = report.transcript;
+    if (transcript && "problem" in transcript) say(`Transcript not exported: ${transcript.problem}. The agent's own files are kept in agent-session/.`);
+    else if (transcript) say(`Transcript exported from ${transcript.from} (agent-session/transcript.jsonl, ${transcript.lines} lines)`);
+    for (const note of report.notes) say(note);
     control.release();
   }
 
@@ -267,26 +251,6 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
   if (ended === "done" && record.grade && record.graders.length) await runGraders(config, dir, io);
   else if (ended !== "done" && record.graders.length) say(`Not graded, since the run didn't finish. To grade it anyway: evalh grade ${runRef(dir)}`);
   say(`Saved in ${dir}`);
-}
-
-type Exported = { text: string; from: string } | { problem: string };
-
-/** Export the transcript from the agent's running container. */
-async function exportLive(profile: Profile, container: string): Promise<Exported> {
-  try {
-    return { text: await exec("docker", exportExecArgs(profile, container)), from: "from the running agent" };
-  } catch (error) {
-    return { problem: (error as Error).message };
-  }
-}
-
-/** Export the transcript from the saved home, in a new container (the agent's is already removed). */
-async function exportSaved(profile: Profile, image: string, container: string, home: string, live: string): Promise<Exported> {
-  try {
-    return { text: await exec("docker", exportRunArgs(profile, image, `${container}-export`, home)), from: "from the saved home (the agent's container was gone)" };
-  } catch (error) {
-    return { problem: `from the running agent: ${live}; from the saved home: ${(error as Error).message}` };
-  }
 }
 
 /** Append a timestamped line to the run's log.txt. */

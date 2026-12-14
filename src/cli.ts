@@ -5,15 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { Agent, modelOption, optionValues } from "./acp.ts";
-import { buildImage, dockerRunArgs, exec, exportExecArgs, loadProfile, REPO } from "./agent.ts";
+import { dockerHost, exec, loadProfile, REPO } from "./agent.ts";
 import { keyVariable, loadConfig, type Config } from "./config.ts";
-import { modelValues, planLogins, prepareHome, viaOAuth } from "./home.ts";
+import { modelValues, planLogins, viaOAuth } from "./home.ts";
 import { listEvaluations, loadEvaluation } from "./evaluation.ts";
 import { checkModel, decide, llm, login, makeModels, readLogins } from "./models.ts";
 import { executeRun, prepareRun, runGraders, type IO } from "./run.ts";
 import { answerRun, detachedAsker, FINAL, recordProcess, runState, stopRun } from "./control.ts";
 import { findRun, listRuns, readRun, runRef, writeJson } from "./runs.ts";
+import { AgentRuntime } from "./runtime.ts";
 import { loadTrimRules, logTexts, trimTranscript } from "./trim.ts";
 
 const HELP = `evalh: run evaluations of AI agents
@@ -330,53 +330,50 @@ async function cmdValidate(config: Config, args: string[]) {
     return report(checks, values.json);
   }
   if (!values["no-handshake"]) {
-    let image;
-    try {
-      image = await buildImage(config, profile);
-      add("image builds", undefined, image.image);
-    } catch (error) {
-      add("image builds", (error as Error).message);
+    if (!plan.problems.length) await handshake(config, profile, evaluation.model, add);
+    else {
+      // The agent can't start without its login; the image can still be checked.
+      try {
+        add("image builds", undefined, (await dockerHost(config).build(profile, () => {})).image);
+      } catch (error) {
+        add("image builds", (error as Error).message);
+      }
     }
-    if (image && !plan.problems.length) await handshake(config, profile, image.image, evaluation.model, add);
   }
   report(checks, values.json);
 }
 
-/** Start the agent with a prepared home, do the ACP handshake and open a session. No model calls. */
-async function handshake(config: Config, profile: ReturnType<typeof loadProfile>, image: string, model: string | undefined, add: (check: string, problem?: string, detail?: string) => void) {
+/** Start the agent as a run would (image, home, ACP handshake, session, model), then end it as a run
+ *  would (transcript export, cleanup). No model calls: choosing the model is a configuration call. */
+async function handshake(config: Config, profile: ReturnType<typeof loadProfile>, model: string | undefined, add: (check: string, problem?: string, detail?: string) => void) {
   const scratch = mkdtempSync(join(tmpdir(), "evalh-validate-"));
-  const container = `evalh-validate-${process.pid}`;
-  let home;
-  let agent;
+  for (const sub of ["workspace", "agent-session"]) mkdirSync(join(scratch, sub));
+  const notes: string[] = [];
+  const runtime = new AgentRuntime({
+    config,
+    profile,
+    model,
+    name: `evalh-validate-${process.pid}`,
+    holder: "evalh validate",
+    workspace: join(scratch, "workspace"),
+    sessionDir: join(scratch, "agent-session"),
+    log: () => {},
+    notify: (text) => notes.push(text),
+    onWait: (held) => console.error(`Waiting for ${held.note} to finish (it uses the same OAuth login)`),
+    host: dockerHost(config),
+  });
   try {
-    home = await prepareHome(config, profile, model, "evalh validate", (held) => console.error(`Waiting for ${held.note} to finish (it uses the same OAuth login)`));
-    agent = new Agent("docker", dockerRunArgs(profile, image, container, { workspace: scratch, home: home.dir, env: Object.keys(home.env) }), { env: home.env });
-    const init = await agent.initialize();
-    add("ACP handshake", undefined, `${init.agentInfo?.name ?? "agent"} ${init.agentInfo?.version ?? ""}, protocol ${init.protocolVersion}`);
-    const session = await agent.newSession(profile.container.workspace);
-    add("ACP session");
-    if (model) {
-      const option = modelOption(session.configOptions);
-      const values = option ? optionValues(option) : [];
-      const value = home.acpModel!;
-      if (option && values.includes(value)) add(`agent model ${value} over ACP`, undefined, `current: ${option.currentValue}`);
-      else if (option) add(`agent model ${value} over ACP`, home.modelInFile ? undefined : `not offered. The agent offers: ${values.join(", ")}`, home.modelInFile ? `not listed (offers: ${values.join(", ") || "none"}); set in the config file` : undefined);
-      else add(`agent model ${model}`, home.modelInFile ? undefined : "the agent offers no model choice over ACP and its profile has no model config rule", home.modelInFile ? "set in the config file (not offered over ACP)" : undefined);
-    }
-    if (profile.transcript.export) {
-      try {
-        const text = await exec("docker", exportExecArgs(profile, container));
-        add("transcript export", undefined, `${text ? text.split("\n").length : 0} lines`);
-      } catch (error) {
-        add("transcript export", (error as Error).message);
-      }
-    }
+    const started = await runtime.start();
+    const info = started.capabilities.agentInfo;
+    add("agent starts", undefined, `${started.image}; ${info?.name ?? "agent"} ${info?.version ?? ""}, protocol ${started.capabilities.protocolVersion}`);
+    if (model) add(`agent model ${model}`, undefined, notes.find((note) => note.includes("config file")) ?? "set over ACP");
   } catch (error) {
-    add("ACP handshake", (error as Error).message);
+    add("agent starts", (error as Error).message);
   } finally {
-    await agent?.close().catch(() => {});
-    await exec("docker", ["rm", "-f", container]).catch(() => {});
-    for (const note of (await home?.finish()) ?? []) add("agent home", undefined, note);
+    const report = await runtime.end();
+    const transcript = report.transcript;
+    if (transcript) add("transcript export", "problem" in transcript ? transcript.problem : undefined, "problem" in transcript ? undefined : `${transcript.lines} lines, from ${transcript.from}`);
+    for (const note of report.notes) add("agent home", undefined, note);
     rmSync(scratch, { recursive: true, force: true });
   }
 }

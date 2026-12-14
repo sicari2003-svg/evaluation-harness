@@ -1,6 +1,6 @@
 // The harness's side of ACP: start the agent (in its container), talk to it over stdin/stdout,
 // and record every message in events.jsonl.
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import {
@@ -54,11 +54,12 @@ export class Agent {
   exited: Promise<number | null>;
   private onUpdate?: (update: SessionUpdate) => void;
 
-  constructor(command: string, args: string[], options: { events?: string; stderr?: (text: string) => void; env?: Record<string, string> }) {
-    this.process = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...options.env } });
+  /** Talk ACP to an agent process started with stdin, stdout and stderr as pipes. */
+  constructor(child: ChildProcess, options: { events?: string; stderr?: (text: string) => void }) {
+    this.process = child;
     this.process.stderr!.on("data", (chunk) => options.stderr?.(String(chunk)));
     this.exited = new Promise((done) => this.process.on("close", (code) => done(code)));
-    this.process.on("error", (error) => options.stderr?.(`could not start ${command}: ${error.message}\n`));
+    this.process.on("error", (error) => options.stderr?.(`could not start the agent: ${error.message}\n`));
     const stream = ndJsonStream(
       Writable.toWeb(this.process.stdin!) as WritableStream<Uint8Array>,
       Readable.toWeb(this.process.stdout!) as ReadableStream<Uint8Array>,

@@ -2,6 +2,7 @@
 // the harness relies on. The user's local <home>/agents/<name>/Dockerfile, if present,
 // builds on the base image (FROM ${BASE}) to match their production setup.
 import { spawn } from "node:child_process";
+import type { AgentHost } from "./runtime.ts";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,8 +51,11 @@ export type Profile = {
   model?: { file?: string; set?: Record<string, string>; acp_value?: string };
 };
 
-export function listProfiles(): string[] {
-  const dir = join(REPO, "agents");
+/** Where real agent profiles live: agents/<name>/profile.json in the repo. */
+export const PROFILES = join(REPO, "agents");
+
+export function listProfiles(folder = PROFILES): string[] {
+  const dir = folder;
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, "profile.json")))
@@ -61,10 +65,10 @@ export function listProfiles(): string[] {
 /** An image pinned by tag (for people) and digest (for Docker): <name>:<tag>@sha256:<digest>. */
 export const IMAGE_PIN = /^[^@\s]+:[^@:/\s]+@sha256:[0-9a-f]{64}$/;
 
-export function loadProfile(name: string): Profile {
-  const dir = join(REPO, "agents", name);
+export function loadProfile(name: string, folder = PROFILES): Profile {
+  const dir = join(folder, name);
   const file = join(dir, "profile.json");
-  if (!existsSync(file)) throw new Error(`No agent profile "${name}" (agents with one: ${listProfiles().join(", ") || "none"})`);
+  if (!existsSync(file)) throw new Error(`No agent profile "${name}" (agents with one: ${listProfiles(folder).join(", ") || "none"})`);
   const raw = JSON.parse(readFileSync(file, "utf8"));
   const problems: string[] = [];
   const strings = (value: unknown) => Array.isArray(value) && value.length > 0 && value.every((part) => typeof part === "string");
@@ -180,4 +184,19 @@ export function exportExecArgs(profile: Profile, container: string): string[] {
 export function exportRunArgs(profile: Profile, image: string, container: string, home: string): string[] {
   const [command, ...args] = profile.transcript.export!;
   return ["run", "--rm", "--init", "--name", container, "--label", "evalh=1", ...asYou(), "-v", `${home}:${profile.container.home}`, "--entrypoint", command, image, ...args];
+}
+
+/** The agent runtime's Docker adapter: the agent in a container built from its profile. */
+export function dockerHost(config: Config): AgentHost {
+  return {
+    build: (profile, onOutput) => buildImage(config, profile, onOutput),
+    // API keys reach the container by name (-e NAME), their values from the docker client's environment.
+    start: (profile, image, name, place) =>
+      spawn("docker", dockerRunArgs(profile, image, name, { workspace: place.workspace, home: place.home, env: Object.keys(place.env) }), { stdio: "pipe", env: { ...process.env, ...place.env } }),
+    exportLive: (profile, name) => exec("docker", exportExecArgs(profile, name)),
+    exportSaved: (profile, image, name, home) => exec("docker", exportRunArgs(profile, image, name, home)),
+    remove: async (name) => {
+      await exec("docker", ["rm", "-f", name]).catch(() => {});
+    },
+  };
 }

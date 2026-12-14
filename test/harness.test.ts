@@ -1,5 +1,6 @@
 // Tests that need no Docker and no model calls. Run with: npm test
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,6 +13,7 @@ import { parseAnswer } from "../src/guide.ts";
 import { tryLock } from "../src/lock.ts";
 import { logTexts, parseTrimRules, trimTranscript } from "../src/trim.ts";
 import { executeRun, prepareRun, runGraders } from "../src/run.ts";
+import { localHost, TEST_PROFILES } from "./local-host.ts";
 import { RunControl, runState } from "../src/control.ts";
 import { findRun, runRef } from "../src/runs.ts";
 
@@ -20,12 +22,12 @@ const temp = () => mkdtempSync(join(tmpdir(), "evalh-test-"));
 
 test("ACP client: handshake, model, turns, errors, event log", async () => {
   const events = join(temp(), "events.jsonl");
-  const agent = new Agent(process.execPath, [FAKE], { events });
+  const agent = new Agent(spawn(process.execPath, [FAKE], { stdio: "pipe" }), { events });
   try {
     const init = await agent.initialize();
     assert.equal(init.agentInfo?.name, "fake-agent");
     const session = await agent.newSession("/workspace");
-    await assert.rejects(agent.setModel(session.sessionId, session.configOptions, "fake/zzz"), /offers: fake\/a, fake\/b, openai-api:b/);
+    await assert.rejects(agent.setModel(session.sessionId, session.configOptions, "fake/zzz"), /offers: fake\/a, fake\/b$/);
     await agent.setModel(session.sessionId, session.configOptions, "fake/b");
     const turn = await agent.turn(session.sessionId, "hi");
     assert.deepEqual(turn, { text: "Echo (fake/b): hi", stopReason: "end_turn", toolCalls: 1 }); // text after the tool call only
@@ -98,16 +100,16 @@ test("a whole run with a human user: agent error, continue, done, graders", asyn
   writeFileSync(join(home, "demo", "prompt.md"), "Build the thing.");
   writeFileSync(
     join(home, "demo", "evaluation.json"),
-    JSON.stringify({ agent: "hermes", prompt: "prompt.md", guide: false, model: "openai/b", graders: [{ name: "check", command: 'test -f "$RUN_DIR/run.json" && echo graded && echo note > "$GRADE_DIR/extra.txt"' }] }),
+    JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, model: "fake/b", graders: [{ name: "check", command: 'test -f "$RUN_DIR/run.json" && echo graded && echo note > "$GRADE_DIR/extra.txt"' }] }),
   );
   const config = loadConfig(home, () => {});
-  const dir = await prepareRun(config, { evaluation: "demo", grade: true });
+  const dir = await prepareRun(config, { evaluation: "demo", grade: true, profiles: TEST_PROFILES });
   assert.equal(findRun(config, "demo/latest"), dir);
 
   const answers = ["FAIL now", "", "done"];
   const asked: string[] = [];
   const said: string[] = [];
-  await executeRun(config, dir, { say: (text) => said.push(text), ask: async (question) => (asked.push(question), answers.shift() ?? null) }, { agentCommand: [process.execPath, [FAKE]] });
+  await executeRun(config, dir, { say: (text) => said.push(text), ask: async (question) => (asked.push(question), answers.shift() ?? null) }, { host: localHost(), profiles: TEST_PROFILES });
 
   const status = runState(dir)!;
   assert.equal(status.state, "done", JSON.stringify(status));
@@ -118,7 +120,9 @@ test("a whole run with a human user: agent error, continue, done, graders", asyn
   const sent = events.filter((e) => e.direction === "to-agent" && e.message.method === "session/prompt").map((e) => e.message.params.prompt[0].text);
   assert.deepEqual(sent, ["Build the thing.", "FAIL now", "Pick up where you left off."]);
   const chosen = events.filter((e) => e.direction === "to-agent" && e.message.method === "session/set_config_option").map((e) => e.message.params.value);
-  assert.deepEqual(chosen, ["openai-api:b"], "the model is set over ACP, in the agent's own name");
+  assert.deepEqual(chosen, ["fake/b"], "the model is set over ACP, in the agent's own name");
+  const exported = readFileSync(join(dir, "agent-session", "transcript.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(exported.map((line) => line.user), ["Build the thing.", "Pick up where you left off."], "the agent's transcript is exported (the FAIL turn errored, so it isn't in it)");
   assert.equal(readFileSync(join(dir, "grades", "check", "output.txt"), "utf8"), "graded\n");
   assert.ok(existsSync(join(dir, "grades", "check", "extra.txt")));
   assert.ok(existsSync(join(dir, "settings", "prompt.md")));
@@ -135,7 +139,7 @@ test("a whole run with a human user: agent error, continue, done, graders", asyn
   writeFileSync(join(home, "demo", "trim-b.json"), JSON.stringify({ budget: 1000000 }));
   writeFileSync(
     join(home, "demo", "evaluation.json"),
-    JSON.stringify({ agent: "hermes", prompt: "prompt.md", guide: false, trim: "trim.json", graders: [
+    JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, trim: "trim.json", graders: [
       { name: "a", command: 'cat "$TRANSCRIPT"' },
       { name: "b", trim: "trim-b.json", command: 'cat "$TRANSCRIPT"' },
     ] }),
@@ -395,9 +399,9 @@ async function preparedRun(graders: { name: string; command: string }[]) {
   writeFileSync(join(home, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "not-a-real-key" } }), { mode: 0o600 });
   mkdirSync(join(home, "demo"));
   writeFileSync(join(home, "demo", "prompt.md"), "Build the thing.");
-  writeFileSync(join(home, "demo", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "prompt.md", guide: false, model: "openai/b", graders }));
+  writeFileSync(join(home, "demo", "evaluation.json"), JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, model: "fake/b", graders }));
   const config = loadConfig(home, () => {});
-  return { config, dir: await prepareRun(config, { evaluation: "demo", grade: true }) };
+  return { config, dir: await prepareRun(config, { evaluation: "demo", grade: true, profiles: TEST_PROFILES }) };
 }
 
 test("grader output and failures go to log.txt, also when nobody watches the run", async () => {
@@ -432,7 +436,7 @@ test("a stop request ends a run that is paused waiting for an answer", { timeout
       return new Promise<string | null>(() => {});
     },
   };
-  await executeRun(config, dir, io, { agentCommand: [process.execPath, [FAKE]] });
+  await executeRun(config, dir, io, { host: localHost(), profiles: TEST_PROFILES });
   assert.equal(asked.length, 1);
   assert.match(asked[0], /usage limit reached/);
   const status = runState(dir)!;

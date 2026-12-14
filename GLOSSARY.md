@@ -25,6 +25,28 @@ A person's reply to a **Question**: a message to send, continue, or **Stop**.
 A person's request to end a **Run** early; the run ends **Stopped** and is not graded.
 _Avoid_: Cancel, kill, abort
 
+### Agents
+
+**Agent**:
+The AI agent being evaluated, such as Hermes, as it runs in its container during a **Run**.
+_Avoid_: Bot, assistant, harness (evalh is the harness)
+
+**Agent profile**:
+What evalh must know about an **Agent**: its image, how to start it over ACP, its providers and its **Transcript**.
+_Avoid_: Config, manifest
+
+**Agent home**:
+The **Agent**'s home folder for one **Run**, copied from your template home with the run's logins and model written in.
+_Avoid_: Workspace
+
+**Workspace**:
+The folder the **Agent** works in during a **Run**, kept in the run folder.
+_Avoid_: Agent home, working directory
+
+**Transcript**:
+The **Agent**'s own record of the conversation, exported in its native format for the graders.
+_Avoid_: Log (evalh's log.txt), events (the ACP messages)
+
 ### Run states
 
 **Paused**:

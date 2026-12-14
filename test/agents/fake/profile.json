@@ -1,0 +1,12 @@
+{
+  "image": "evalh-fake-agent:test@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "acp": { "native": true, "start": ["fake-agent"] },
+  "container": { "home": "/home/agent", "workspace": "/workspace" },
+  "transcript": {
+    "paths": ["record.jsonl"],
+    "export": ["cat", "record.jsonl"],
+    "format": "One JSON object per turn: what the user sent and what the agent answered."
+  },
+  "providers": { "fake": { "name": "fake", "key": "FAKE_API_KEY" } },
+  "model": { "acp_value": "{provider}/{model}" }
+}
