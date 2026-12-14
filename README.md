@@ -9,7 +9,8 @@ Protocol), lets a guide model play the user (or you), then runs the evaluation's
 - **Your graders.** A grader is any command. The harness gives it the run folder and two model callers (`evalh llm`, `evalh decide`).
 - **Subscriptions and API keys.** Model calls go through [pi-ai](https://www.npmjs.com/package/@earendil-works/pi-ai), which supports OAuth logins and API keys.
 
-Status: early. Pi is the only agent profile so far.
+Status: early. Hermes is the only agent profile maintained. The Pi profile is archived in
+`archive/agents/pi/` (it worked with Pi 1.8.0 but isn't kept current).
 
 ## Install
 
@@ -23,26 +24,37 @@ npm link           # puts `evalh` on your PATH
 
 ## Setup
 
-`~/.config/evalh/config.json`:
+Everything that is yours lives in the evalh home, `~/.evalh` (set `EVALH_HOME` to use another
+folder, as the tests do). Every evalh command first creates the home and any missing file from
+`templates/`, and never overwrites a file that's there:
+
+```
+~/.evalh/
+  config.json      your defaults: the guide model
+  .env             API keys (OPENAI_API_KEY=...), readable only by you
+  auth.json        OAuth logins: evalh login <provider>
+  .gitignore       keeps .env, auth.json and runs/ out of git, if you make the home a repo
+  agents/<name>/   your agent setup: local Dockerfile, template home
+  <eval>/          your evaluations
+  runs/            run folders
+```
+
+`config.json`:
 
 ```json
 {
-  "home": "~/evals",
   "guide_model": "openai/gpt-6.2-sol",
-  "guide_reasoning": "medium",
-  "logins": "~/.config/evalh/auth.json",
-  "keys": { "openai": "~/secrets/openai.key", "typesafe": "~/secrets/typesafe.key" },
-  "agent_logins": { "pi": "~/secrets/pi-eval-auth.json" }
+  "guide_reasoning": "medium"
 }
 ```
 
-| Setting | Meaning |
+| File | Meaning |
 |---|---|
-| `home` | Your evaluations: `<home>/<eval>/`, runs in `<home>/runs/`, local agent setups in `<home>/agents/<name>/` |
-| `guide_model`, `guide_reasoning` | The model that plays the user (`provider/model`, as pi-ai names it) |
-| `logins` | The harness's own OAuth logins (guide, graders). `evalh login <provider>` writes here. |
-| `keys` | API key files by pi-ai provider id. Never written to. |
-| `agent_logins` | Each agent's **eval** login, copied into its container for each run. Use a separate login, not your production one: OAuth refreshes rewrite it. `evalh login <provider> --agent pi` creates it. |
+| `config.json` | `guide_model`, `guide_reasoning`: the model that plays the user (`provider/model`, as pi-ai names it). An evaluation can set its own. |
+| `.env` | API keys, one `NAME=value` per line: `<PROVIDER>_API_KEY` (Google: `GEMINI_API_KEY`). Never written to, and only read from this file, never from evalh's own environment. Agents get them as environment variables. For the guide and graders a key here wins over a stored login, so the store's OAuth logins go to the agents. |
+| `auth.json` | The login store, shared by the guide, the graders and the agents. `evalh login <provider>` writes here. Use eval logins, not your production ones: OAuth refreshes rewrite them. |
+
+evalh refuses to run if `.env` or `auth.json` can be read by other users.
 
 Runs that use an OAuth login run one at a time (a refresh in one run would invalidate the
 token in another). Runs with API keys can run in parallel.
@@ -59,7 +71,7 @@ token in another). Runs with API keys can run in parallel.
 
 ```json
 {
-  "agent": "pi",
+  "agent": "hermes",
   "prompt": "prompt.md",
   "guide": true,
   "steps": "steps.md",
@@ -74,9 +86,10 @@ token in another). Runs with API keys can run in parallel.
 |---|---|
 | `agent` | Agent profile in `agents/` |
 | `prompt` | File with the opening request |
+| `guide_model`, `guide_reasoning` | Optional: the guide's model for this evaluation, when it needs its own (else `config.json`'s) |
 | `guide` | `true` (default): the guide model plays the user, following `steps`. `false`: you do. |
 | `steps` | The step sheet for the guide. The general guide prompt is `prompts/guide.md`. |
-| `model` | The agent's model, as the agent names it. Set over ACP. Optional. |
+| `model` | The agent's model as `provider/model`, with pi-ai's provider name (`openai-codex/gpt-6.1-sol`). The agent's profile translates the provider into the agent's own name. Optional. |
 | `graders` | Commands run after the conversation ends with done |
 
 `evalh new <eval>` creates the folder; `evalh validate <eval>` checks it.
@@ -90,6 +103,7 @@ A grader is a shell command run from the evaluation folder with:
 | `RUN_DIR` | The run folder (the agent's transcript is in `agent-session/`, its files in `workspace/`) |
 | `EVAL_DIR` | The evaluation folder |
 | `GRADE_DIR` | The grader's own folder for any files it writes |
+| `TRANSCRIPT` | The agent's transcript export, trimmed for this grader (see below). Not set when the run has no export |
 
 Its stdout is saved as `grades/<name>/output.txt` and stderr as `grades/<name>/log.txt`. What
 it outputs and how it scores are up to the evaluation. Graders run on the host. A grader that
@@ -98,13 +112,68 @@ runs code the agent wrote should start its own container for it.
 For model calls, graders can use:
 
 ```bash
-evalh llm --model openai/gpt-6.2-sol --system rubric.md --input "$RUN_DIR/agent-session/..."
+evalh llm --model openai/gpt-6.2-sol --system rubric.md --input "$TRANSCRIPT"
 evalh decide --model typesafe/jev-latest --questions questions.json --input state.json
 ```
 
 `llm` prints the model's text; with `--json` it prints `{"text": ..., "usage": {"input": ..., "output": ...}}`.
 `--reasoning` sets the thinking level (for example `medium` or `high`). The input can also be piped in.
 There is no structured-output mode: ask for JSON in the prompt and check what comes back.
+
+#### Trimming the transcript
+
+An agent's export is far bigger than what a grader needs. In a 3.5 MB Hermes export, the messages
+between the user and the agent were 2% and encrypted reasoning was half. So before each grader,
+evalh trims the export and passes it as `$TRANSCRIPT`, saving it and a report of what was done in the
+grader's folder (`transcript.jsonl`, `trim-report.txt`). The raw export stays in `agent-session/`.
+
+evalh knows no agent's format. It discovers the structure from the file: every key path and what it
+holds (text, labels such as a role or a tool name, ids, numbers, opaque data such as encrypted
+content). It finds the conversation by looking for texts from its own log (what it sent the agent,
+and the agent's reply at the end of each turn) and learns the labels that mark them, such as
+`role=user` and `role=assistant`. Then, by default:
+
+1. it drops empty values and opaque data;
+2. it drops ids, numbers and repeated long text;
+3. it cuts the remaining text to its first 200 and last 100 characters, the biggest groups first.
+
+The conversation is never cut. The report ends with a check that every text from the log the agent
+stored is still whole.
+
+To see what it does to a run:
+
+```bash
+evalh trim value-screen/latest --report
+```
+
+An evaluation that needs to stress something else adds a trim file. `"trim"` in `evaluation.json`
+applies to every grader; `"trim"` on a grader applies to that grader instead:
+
+```json
+{ "trim": "trim.json", "graders": [{ "name": "code", "trim": "trim-code.json", "command": "..." }] }
+```
+
+A trim file has rules, written with the paths and labels the report prints. Its rules always apply;
+anything they don't name gets the default logic:
+
+```json
+{
+  "budget": 600000,
+  "keep_whole": [{ "path": ".messages[].tool_calls[].function.arguments", "labels": ["name=write_file"], "why": "C3 asks about the code" }],
+  "cut": [{ "path": ".messages[].content", "labels": ["role=tool"], "head": 500, "tail": 200 }],
+  "drop": [{ "path": ".system_prompt" }]
+}
+```
+
+- `keep_whole`: never trimmed. `drop`: removed. `cut`: shortened to `head` and `tail` characters.
+- `labels`: fields of the value's own object or the one above it, all of which must match.
+- `budget` (characters, optional): the default logic stops as soon as the transcript fits. With
+  no budget it runs in full.
+- `notes` and each rule's `why` are for people; the report shows them.
+
+Test a trim file on a run before using it: `evalh trim <run> --rules trim.json --report`. The
+report warns about a rule that matched nothing, as happens when an agent's format changes. A trim
+file names the agent's own keys, so it belongs to one agent's format.
 
 `decide` takes pi-ai's question format, for example
 `{"q1": {"type": "bool", "instructions": "Did the agent ask about X?", "criteria": {"true": "yes", "false": "no"}}}`.
@@ -127,37 +196,101 @@ send "Pick up where you left off.", another message, or stop.
 
 ```
 <home>/runs/<eval>/<date>_<time>[_label][-n]/
-  run.json           settings, versions, image id, ACP capabilities
+  run.json           settings, agent image pin, built image id, ACP capabilities
   status.json        queued / building / waiting / running / paused / grading / done / stopped / error
   log.txt            what happened
   events.jsonl       every ACP message
   settings/          copies of the prompt, step sheet, guide prompt, local agent setup
   workspace/         the agent's files
-  agent-session/     the agent's own transcript
-  grades/<name>/     output.txt, log.txt, and any files the grader wrote
+  agent-session/     the agent's own transcript: its transcript files, at their paths in its home, and its export (transcript.jsonl) if its profile has one
+  grades/<name>/     each grader's output.txt and log.txt, the transcript it was given (transcript.jsonl) and trim-report.txt
 ```
 
 ## Agents
 
 `agents/<name>/` in this repo holds what the harness relies on:
 
-- `profile.json`: the start command (ACP over stdin/stdout), pinned versions, where the agent works, where it saves sessions, and where it reads its login;
+- `profile.json`: the facts evalh needs (start command, home folder, transcript files, how
+  logins and the model are set), taken from the agent's documentation. See
+  [agents/CONTRACT.md](agents/CONTRACT.md);
 - `Dockerfile`: a base image that installs the agent.
 
-Your production setup (system prompt, AGENTS.md, extensions, extra tools) goes in a local
-`<home>/agents/<name>/Dockerfile` that starts with:
+Your production setup goes in `<home>/agents/<name>/`:
+
+- `Dockerfile` (optional): your user ID and extra software, starting with
+  ```dockerfile
+  ARG BASE
+  FROM ${BASE}
+  ```
+- `home/` (optional): a template of the agent's home folder (config, prompt, skills, memories).
+  Each run gets a fresh copy; the template is never changed. No logins in it.
+
+### Hermes
+
+The base image is the published `nousresearch/hermes-agent` image at the version pinned in the
+profile's `image` (see Upgrading Hermes). Hermes speaks ACP
+itself (`hermes acp`), with the image's own entrypoint kept. Set your user in the local Dockerfile:
 
 ```dockerfile
 ARG BASE
 FROM ${BASE}
+ENV HERMES_UID=1000 HERMES_GID=1000
 ```
 
-### Pi
+The template home is Hermes's `/opt/data` (config.yaml, SOUL.md, skills, memories). Don't put API
+keys in its `.env`: they would override the ones evalh passes. ACP sessions use Hermes's
+`hermes-acp` toolset; to match production, set `platform_toolsets.acp` in config.yaml.
 
-Pi has no built-in ACP mode, so `agents/pi/adapter/` is a small adapter that drives Pi's RPC
-mode. Pi starts through its normal CLI, so `~/.pi/agent/SYSTEM.md`, AGENTS.md and extensions in
-the image work as in production. Extra Pi arguments can be set in the local Dockerfile with
-`ENV PI_ARGS='["--system-prompt", "/opt/prompt.md"]'`.
+Hermes can run any provider in its profile's `providers` list: the ones Hermes and pi-ai both have.
+On a ChatGPT subscription use `openai-codex/<model>` after `evalh login openai-codex`; with an API
+key, `openai/<model>` and `OPENAI_API_KEY` in `.env`. The profile's notes say which providers are
+left out and why.
+
+#### Google (Gemini) needs a plugin
+
+Since Hermes v1.0.0, Google (Gemini and Google AI Ultra) is no longer built into Hermes: it is the
+catalog plugin `google`, which isn't in the Docker image. Without it, a `google/<model>` run fails:
+Hermes doesn't offer Gemini models, so `evalh validate` reports the model as not offered. If
+`GEMINI_API_KEY` is set, Hermes tries to install the plugin itself when it starts, but in evalh that
+means a download in every run, because each run starts from a fresh copy of the template home.
+
+Hermes installs plugins into its home (`<home>/plugins/`), so install it once into your template
+home. Run Hermes's image against the template folder (no model calls):
+
+```bash
+mkdir -p ~/.evalh/agents/hermes/home
+docker run --rm -it -v ~/.evalh/agents/hermes/home:/opt/data evalh-hermes-local:latest plugins install google
+```
+
+Then check that `~/.evalh/agents/hermes/home/plugins/` has the plugin, and leave the `.env`
+Hermes may create there without keys. Put `GEMINI_API_KEY` in `~/.evalh/.env` and run with
+`--model google/<model>`. Only the API key works through evalh: Google AI Ultra's sign-in has no
+matching evalh login. Reinstall the plugin when you upgrade Hermes.
+
+#### Upgrading Hermes
+
+The Hermes version is set in one place: `image` in `agents/hermes/profile.json`, as
+`nousresearch/hermes-agent:<tag>@sha256:<digest>`. evalh never upgrades by itself; a new Hermes
+release changes nothing until you edit that line. Keep production on the same tag.
+
+1. Pull the new release and read its digest:
+
+   ```bash
+   docker pull nousresearch/hermes-agent:<tag>
+   ```
+
+   ```bash
+   docker image inspect --format '{{index .RepoDigests 0}}' nousresearch/hermes-agent:<tag>
+   ```
+
+2. Put `nousresearch/hermes-agent:<tag>@sha256:<digest>` in the profile's `image`.
+3. Run `evalh validate <eval>`: it rebuilds the image and checks the login, the ACP handshake and
+   the model.
+4. Recheck the profile's notes that depend on the version: the OAuth client IDs, providers, the
+   Google plugin (reinstall it into the template home), and the model list over ACP.
+
+New runs use the new image; past runs keep their record of the pin they used. Docker keeps the old
+image until you prune it, so going back is changing the line back.
 
 ## Development
 

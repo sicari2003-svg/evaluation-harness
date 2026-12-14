@@ -6,12 +6,13 @@ import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@a
 
 let model = "fake/a";
 const options = () => [
-  { id: "model", name: "Model", category: "model", type: "select" as const, currentValue: model, options: [{ value: "fake/a", name: "A" }, { value: "fake/b", name: "B" }] },
+  { id: "model", name: "Model", category: "model", type: "select" as const, currentValue: model, options: [{ value: "fake/a", name: "A" }, { value: "fake/b", name: "B" }, { value: "openai-api:b", name: "Hermes-style name, for runs with the hermes profile" }] },
 ];
 
 const app = agent({ name: "fake" })
   .onRequest(methods.agent.initialize, () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: {}, agentInfo: { name: "fake-agent", version: "1.0" } }))
-  .onRequest(methods.agent.session.new, () => ({ sessionId: "s1", configOptions: options() }))
+  // A session in /hang never answers, like an agent stuck while starting up.
+  .onRequest(methods.agent.session.new, ({ params }) => (params.cwd === "/hang" ? new Promise<never>(() => {}) : { sessionId: "s1", configOptions: options() }))
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
     model = String(params.value);
     return { configOptions: options() };

@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import type { Credential, CredentialInfo, CredentialStore, Models, ThinkingLevel } from "@earendil-works/pi-ai";
 import { builtinModels, builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { Config } from "./config.ts";
+import { envKey, type Config } from "./config.ts";
 import { withLock } from "./lock.ts";
 
 type Logins = Record<string, Credential>;
@@ -22,44 +22,38 @@ export function writeLogins(file: string, logins: Logins) {
   writeFileSync(file, JSON.stringify(logins, null, 2) + "\n", { mode: 0o600 });
 }
 
-/** Logins from a file, plus API keys read from key files. Key files are never written. */
-/** A key file holds the key alone, or one line like `OPENAI_API_KEY=...` (optionally after `export `). */
-export function keyFromFile(text: string): string {
-  const line = text.trim().replace(/^export\s+/, "");
-  const match = line.match(/^[A-Za-z_][A-Za-z0-9_]*=(.*)$/s);
-  return (match ? match[1] : line).trim().replace(/^(["'])(.*)\1$/s, "$2");
-}
-
 export class FileCredentialStore implements CredentialStore {
   file: string;
-  /** Path to a key file per provider. */
-  keys: Record<string, string>;
-  constructor(file: string, keys: Record<string, string> = {}) {
+  /** The API key per provider (from the home's .env). */
+  key: (providerId: string) => string | undefined;
+  constructor(file: string, key: (providerId: string) => string | undefined = () => undefined) {
     this.file = file;
-    this.keys = keys;
+    this.key = key;
   }
   private keyFile(providerId: string): Credential | undefined {
-    const path = this.keys[providerId];
-    return path && existsSync(path) ? { type: "api_key", key: keyFromFile(readFileSync(path, "utf8")) } : undefined;
+    const key = this.key(providerId);
+    return key ? { type: "api_key", key } : undefined;
   }
+  // A key in .env wins over a stored login: the guide and graders use your API key when you gave one,
+  // and the store's OAuth logins go to the agents (see home.ts).
   async read(providerId: string) {
-    return readLogins(this.file)[providerId] ?? this.keyFile(providerId);
+    return this.keyFile(providerId) ?? readLogins(this.file)[providerId];
   }
   async list(): Promise<readonly CredentialInfo[]> {
     const stored = readLogins(this.file);
-    const ids = new Set([...Object.keys(stored), ...Object.keys(this.keys)]);
+    const ids = new Set([...Object.keys(stored), ...builtinProviders().map((provider) => provider.id)]);
     return [...ids].flatMap((providerId) => {
-      const type = stored[providerId]?.type ?? this.keyFile(providerId)?.type;
+      const type = this.keyFile(providerId)?.type ?? stored[providerId]?.type;
       return type ? [{ providerId, type }] : [];
     });
   }
   async modify(providerId: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>) {
+    const key = this.keyFile(providerId);
+    if (key) return fn(key); // never written: .env is the source
     return withLock(this.file + ".lock", async () => {
       const logins = readLogins(this.file);
-      const fromKeyFile = !logins[providerId];
-      const next = await fn(logins[providerId] ?? this.keyFile(providerId));
+      const next = await fn(logins[providerId]);
       if (next === undefined) delete logins[providerId];
-      else if (fromKeyFile && next.type === "api_key") return next; // still the key file's key
       else logins[providerId] = next;
       writeLogins(this.file, logins);
       return next;
@@ -75,7 +69,7 @@ export class FileCredentialStore implements CredentialStore {
 }
 
 export function makeModels(config: Config): Models {
-  return builtinModels({ credentials: new FileCredentialStore(config.logins, config.keys) });
+  return builtinModels({ credentials: new FileCredentialStore(config.logins, (provider) => envKey(config, provider)) });
 }
 
 function split(spec: string): [string, string] {

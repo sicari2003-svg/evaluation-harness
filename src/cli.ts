@@ -5,13 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { Agent } from "./acp.ts";
-import { buildImage, dockerRunArgs, exec, loadProfile, REPO } from "./agent.ts";
-import { loadConfig, type Config } from "./config.ts";
+import { Agent, modelOption, optionValues } from "./acp.ts";
+import { buildImage, dockerRunArgs, exec, exportExecArgs, loadProfile, REPO } from "./agent.ts";
+import { keyVariable, loadConfig, type Config } from "./config.ts";
+import { modelValues, planLogins, prepareHome, viaOAuth } from "./home.ts";
 import { listEvaluations, loadEvaluation } from "./evaluation.ts";
 import { checkModel, decide, llm, login, makeModels, readLogins } from "./models.ts";
 import { executeRun, prepareRun, runGraders, type IO } from "./run.ts";
 import { FINAL, findRun, listRuns, readJson, readRun, readStatus, runRef, setStatus, writeJson } from "./runs.ts";
+import { loadTrimRules, logTexts, trimTranscript } from "./trim.ts";
 
 const HELP = `evalh: run evaluations of AI agents
 
@@ -20,7 +22,7 @@ Usage: evalh <command> [options]
 Running
   run <eval>                 Run an evaluation
       --agent <name>           agent profile (default: the eval's "agent")
-      --model <model>          agent's model, as the agent names it (default: the eval's "model")
+      --model <p/m>            agent's model as provider/model (default: the eval's "model")
       --human                  you play the user instead of the guide
       --guide-model <p/m>      guide model (default: guide_model in the config)
       --guide-reasoning <lvl>  guide reasoning level
@@ -41,22 +43,26 @@ Setting up
   validate <eval>            Check an evaluation, its agent, models, logins and Docker
       --no-handshake           skip starting the agent's container
   new <eval>                 Create an evaluation folder
-  login <provider>           Log in with OAuth (pi-ai) into the harness logins
-      --agent <name>           into that agent's eval login instead
+  login <provider>           Log in with OAuth (pi-ai) into the login store (guide, graders, agents)
       --force                  replace an existing login for the provider
 
-Model calls (for graders)
+For graders
+  trim <run> [--rules <file>] [--report] [--out <file>]
+                             Trim the run's transcript export for graders (the default logic, or a trim
+                             file's rules); prints it, or with --report only the trim report
   llm --model <p/m> --system <text|file> [--input <file>] [--reasoning <lvl>]
                              One chat-model call; input from --input or stdin; prints the reply
   decide --model <p/m> --questions <file> [--input <file>]
                              One decision-model call (e.g. typesafe/jev-latest); prints answers as JSON
 
 Global
-  --config <file>            default ~/.config/evalh/config.json (or EVALH_CONFIG)
   --json                     machine-readable output
   -h, --help
 
-Runs are saved in <home>/runs/<eval>/<date>_<time>[_label]/. Refer to one as <eval>/<run> or <eval>/latest.`;
+The evalh home is ~/.evalh (EVALH_HOME overrides it): config.json (guide model), .env (API keys),
+auth.json (OAuth logins), your agents' setup, evaluations and runs. Missing files are created from
+templates on every command. Runs are saved in <home>/runs/<eval>/<date>_<time>[_label]/. Refer to
+one as <eval>/<run> or <eval>/latest.`;
 
 type Values = Record<string, string | boolean | undefined>;
 
@@ -64,7 +70,7 @@ function parse(args: string[], options: Record<string, { type: "string" | "boole
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { ...options, config: { type: "string" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: { ...options, json: { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
   return { values: values as Values, positionals };
 }
@@ -122,7 +128,7 @@ function detachedIO(dir: string): IO {
 
 function startWorker(config: Config, dir: string) {
   const out = openSync(join(dir, "log.txt"), "a");
-  const child = spawn(join(REPO, "bin", "evalh"), ["_worker", dir, "--config", config.file], { detached: true, stdio: ["ignore", out, out] });
+  const child = spawn(join(REPO, "bin", "evalh"), ["_worker", dir], { detached: true, stdio: ["ignore", out, out] });
   child.unref();
   setStatus(dir, { pid: child.pid });
 }
@@ -146,7 +152,7 @@ async function cmdRun(config: Config, args: string[]) {
   const dirs: string[] = [];
   for (let index = 1; index <= repeat; index++) {
     dirs.push(
-      prepareRun(config, {
+      await prepareRun(config, {
         evaluation: positionals[0],
         agent: values.agent as string | undefined,
         model: values.model as string | undefined,
@@ -231,8 +237,8 @@ function cmdShow(config: Config, args: string[]) {
     const record = readRun(dir);
     const settings: Record<string, string> = {
       agent: record.agent.name,
-      versions: Object.entries(record.agent.versions).map(([name, version]) => `${name} ${version}`).join(", "),
-      image: record.agent.image_id?.replace("sha256:", "").slice(0, 12) ?? "(not built)",
+      "agent image": record.agent.pin?.replace(/@sha256:(.{12}).*/, "@$1") ?? Object.entries(record.agent.versions ?? {}).map(([name, version]) => `${name} ${version}`).join(", "),
+      built: record.agent.image_id?.replace("sha256:", "").slice(0, 12) ?? "(not built)",
       "local setup": record.agent.local_dockerfile ? "yes" : "no",
       model: record.model ?? "(agent default)",
       user: record.user.kind === "guide" ? `guide ${record.user.model}${record.user.reasoning ? ` (${record.user.reasoning})` : ""}` : "human",
@@ -308,28 +314,34 @@ async function cmdValidate(config: Config, args: string[]) {
     return report(checks, values.json);
   }
   const models = makeModels(config);
+  const guideModel = evaluation.guideModel ?? config.guideModel;
   if (evaluation.guide) {
-    if (!config.guideModel) add("guide model", `no "guide_model" in ${config.file}`);
+    if (!guideModel) add("guide model", `no "guide_model" in ${config.file} or the evaluation`);
     else {
-      const problem = checkModel(models, config.guideModel, "chat");
+      const problem = checkModel(models, guideModel, "chat");
       let auth: string | undefined;
       if (!problem) {
         try {
-          const provider = config.guideModel.slice(0, config.guideModel.indexOf("/"));
+          const provider = guideModel.slice(0, guideModel.indexOf("/"));
           auth = (await models.getAuth(provider))?.source;
-          if (!auth) add("guide login", `no login or key for ${provider}: evalh login ${provider}, or "keys" in the config`);
+          if (!auth) add("guide login", `no login or key for ${provider}: evalh login ${provider}, or ${keyVariable(provider)} in ${config.home}/.env`);
         } catch (error) {
           add("guide login", (error as Error).message);
         }
       }
-      add(`guide model ${config.guideModel}`, problem, auth ? `login: ${auth}` : undefined);
+      add(`guide model ${guideModel}`, problem, auth ? `login: ${auth}` : undefined);
     }
   }
-  const login = profile.auth ? config.agentLogins[profile.name] : undefined;
-  if (profile.auth) {
-    if (!login) add("agent login", `no "agent_logins.${profile.name}" in ${config.file}`);
-    else if (!existsSync(login)) add("agent login", `${login} doesn't exist: evalh login <provider> --agent ${profile.name}`);
-    else add("agent login", undefined, `${Object.keys(readLogins(login)).join(", ") || "empty"}`);
+  const plan = planLogins(config, profile, evaluation.model);
+  const keys = Object.keys(plan.env);
+  add("agent login", [...plan.problems, plan.missing].filter(Boolean).join("; ") || undefined, [plan.oauth.length ? `OAuth: ${plan.oauth.join(", ")}` : "", keys.length ? `keys: ${keys.join(", ")}` : ""].filter(Boolean).join("; ") || "none");
+  if (evaluation.model) {
+    try {
+      const values = modelValues(profile, evaluation.model, viaOAuth(plan, evaluation.model));
+      if (Object.keys(values).length) add("agent model in config", undefined, `${profile.model!.file}: ${Object.entries(values).map(([k, v]) => `${k}=${v}`).join(", ")}`);
+    } catch (error) {
+      add("agent model in config", (error as Error).message);
+    }
   }
   try {
     await exec("docker", ["version", "--format", "{{.Server.Version}}"]);
@@ -346,32 +358,46 @@ async function cmdValidate(config: Config, args: string[]) {
     } catch (error) {
       add("image builds", (error as Error).message);
     }
-    if (image) await handshake(profile, image.image, login, evaluation.model, add);
+    if (image && !plan.problems.length) await handshake(config, profile, image.image, evaluation.model, add);
   }
   report(checks, values.json);
 }
 
-/** Start the agent, do the ACP handshake and open a session. No model calls. */
-async function handshake(profile: ReturnType<typeof loadProfile>, image: string, login: string | undefined, model: string | undefined, add: (check: string, problem?: string, detail?: string) => void) {
+/** Start the agent with a prepared home, do the ACP handshake and open a session. No model calls. */
+async function handshake(config: Config, profile: ReturnType<typeof loadProfile>, image: string, model: string | undefined, add: (check: string, problem?: string, detail?: string) => void) {
   const scratch = mkdtempSync(join(tmpdir(), "evalh-validate-"));
-  for (const sub of ["workspace", "session"]) mkdirSync(join(scratch, sub));
   const container = `evalh-validate-${process.pid}`;
-  const agent = new Agent("docker", dockerRunArgs(profile, image, container, { workspace: join(scratch, "workspace"), session: join(scratch, "session"), login: login && existsSync(login) ? login : undefined, loginReadOnly: true }), {});
+  let home;
+  let agent;
   try {
+    home = await prepareHome(config, profile, model, "evalh validate", (held) => console.error(`Waiting for ${held.note} to finish (it uses the same OAuth login)`));
+    agent = new Agent("docker", dockerRunArgs(profile, image, container, { workspace: scratch, home: home.dir, env: Object.keys(home.env) }), { env: home.env });
     const init = await agent.initialize();
     add("ACP handshake", undefined, `${init.agentInfo?.name ?? "agent"} ${init.agentInfo?.version ?? ""}, protocol ${init.protocolVersion}`);
-    const session = await agent.newSession(profile.paths.workspace);
+    const session = await agent.newSession(profile.container.workspace);
     add("ACP session");
     if (model) {
-      const option = session.configOptions?.find((entry) => entry.category === "model");
-      const values = option?.type === "select" ? option.options.flatMap((entry) => ("options" in entry ? entry.options : [entry])).map((entry) => entry.value) : [];
-      add(`agent model ${model}`, !option ? "the agent doesn't offer model selection over ACP" : values.includes(model) ? undefined : `not offered. The agent offers: ${values.join(", ")}`);
+      const option = modelOption(session.configOptions);
+      const values = option ? optionValues(option) : [];
+      const value = home.acpModel!;
+      if (option && values.includes(value)) add(`agent model ${value} over ACP`, undefined, `current: ${option.currentValue}`);
+      else if (option) add(`agent model ${value} over ACP`, home.modelInFile ? undefined : `not offered. The agent offers: ${values.join(", ")}`, home.modelInFile ? `not listed (offers: ${values.join(", ") || "none"}); set in the config file` : undefined);
+      else add(`agent model ${model}`, home.modelInFile ? undefined : "the agent offers no model choice over ACP and its profile has no model config rule", home.modelInFile ? "set in the config file (not offered over ACP)" : undefined);
+    }
+    if (profile.transcript.export) {
+      try {
+        const text = await exec("docker", exportExecArgs(profile, container));
+        add("transcript export", undefined, `${text ? text.split("\n").length : 0} lines`);
+      } catch (error) {
+        add("transcript export", (error as Error).message);
+      }
     }
   } catch (error) {
     add("ACP handshake", (error as Error).message);
   } finally {
-    await agent.close().catch(() => {});
+    await agent?.close().catch(() => {});
     await exec("docker", ["rm", "-f", container]).catch(() => {});
+    for (const note of (await home?.finish()) ?? []) add("agent home", undefined, note);
     rmSync(scratch, { recursive: true, force: true });
   }
 }
@@ -387,10 +413,31 @@ function cmdNew(config: Config, args: string[]) {
   const dir = join(config.home, positionals[0]);
   if (existsSync(dir)) throw new Error(`${dir} already exists`);
   mkdirSync(join(dir, "graders"), { recursive: true });
-  writeJson(join(dir, "evaluation.json"), { agent: "pi", prompt: "prompt.md", guide: true, steps: "steps.md", graders: [] });
+  writeJson(join(dir, "evaluation.json"), { agent: "hermes", prompt: "prompt.md", guide: true, steps: "steps.md", graders: [] });
   writeFileSync(join(dir, "prompt.md"), "The opening request sent to the agent.\n");
   writeFileSync(join(dir, "steps.md"), "# Step sheet\n\n### 1. <step>\n\n**Expected from the agent:** ...\n\n**Criteria to complete:**\n- ...\n");
   console.log(`Created ${dir}: edit prompt.md, steps.md and evaluation.json, then evalh validate ${positionals[0]}`);
+}
+
+function cmdTrim(config: Config, args: string[]) {
+  const { values, positionals } = parse(args, { rules: { type: "string" }, report: { type: "boolean" }, out: { type: "string" } });
+  if (positionals.length !== 1) throw new Error("Usage: evalh trim <run> [--rules <file>] [--report] [--out <file>]");
+  const dir = findRun(config, positionals[0]);
+  const transcript = join(dir, "agent-session", "transcript.jsonl");
+  if (!existsSync(transcript)) throw new Error(`${runRef(dir)} has no transcript export (${transcript})`);
+  const rulesFile = values.rules as string | undefined;
+  const trimmed = trimTranscript(readFileSync(transcript, "utf8"), {
+    rules: rulesFile ? loadTrimRules(rulesFile) : undefined,
+    rulesName: rulesFile,
+    anchors: logTexts(join(dir, "log.txt")),
+  });
+  if (values.report) {
+    process.stdout.write(trimmed.report);
+    return;
+  }
+  if (values.out) writeFileSync(values.out as string, trimmed.output);
+  else process.stdout.write(trimmed.output);
+  process.stderr.write(trimmed.report);
 }
 
 async function cmdLlm(config: Config, args: string[]) {
@@ -417,14 +464,9 @@ async function cmdDecide(config: Config, args: string[]) {
 }
 
 async function cmdLogin(config: Config, args: string[]) {
-  const { values, positionals } = parse(args, { agent: { type: "string" }, force: { type: "boolean" } });
-  if (positionals.length !== 1) throw new Error("Usage: evalh login <provider> [--agent <name>]");
-  let file = config.logins;
-  if (values.agent) {
-    const agentLogin = config.agentLogins[String(values.agent)];
-    if (!agentLogin) throw new Error(`Set "agent_logins": {"${values.agent}": "<file>"} in ${config.file} first`);
-    file = agentLogin;
-  }
+  const { values, positionals } = parse(args, { force: { type: "boolean" } });
+  if (positionals.length !== 1) throw new Error("Usage: evalh login <provider>");
+  const file = config.logins;
   if (readLogins(file)[positionals[0]] && !values.force) throw new Error(`${file} already has a ${positionals[0]} login. Use --force to replace it.`);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -439,8 +481,7 @@ async function main(argv: string[]) {
   const [command, ...rest] = argv;
   if (!command || command === "-h" || command === "--help" || command === "help") return console.log(HELP);
   if (rest.includes("-h") || rest.includes("--help")) return console.log(HELP);
-  const configIndex = rest.indexOf("--config");
-  const config = loadConfig(configIndex >= 0 ? rest[configIndex + 1] : undefined);
+  const config = loadConfig();
   switch (command) {
     case "run": return cmdRun(config, rest);
     case "grade": return cmdGrade(config, rest);
@@ -451,6 +492,7 @@ async function main(argv: string[]) {
     case "list": return cmdList(config, rest);
     case "validate": return cmdValidate(config, rest);
     case "new": return cmdNew(config, rest);
+    case "trim": return cmdTrim(config, rest);
     case "llm": return cmdLlm(config, rest);
     case "decide": return cmdDecide(config, rest);
     case "login": return cmdLogin(config, rest);

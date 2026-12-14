@@ -1,13 +1,15 @@
 // An evaluation is a folder with evaluation.json. Its fields are fixed for every run.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadTrimRules } from "./trim.ts";
 
-export type Grader = { name: string; command: string };
+/** trim: a trim file (in the eval folder) for this grader, instead of the evaluation's. */
+export type Grader = { name: string; command: string; trim?: string };
 
 export type Evaluation = {
   name: string;
   dir: string;
-  /** Agent profile name, e.g. "pi". */
+  /** Agent profile name, e.g. "hermes". */
   agent: string;
   /** The opening request sent to the agent (file in the eval folder). */
   prompt: string;
@@ -17,10 +19,16 @@ export type Evaluation = {
   steps?: string;
   /** The agent's model, as the agent names it. Set through ACP. */
   model?: string;
+  /** The guide's model and reasoning, when this evaluation needs its own (else the config's). */
+  guideModel?: string;
+  guideReasoning?: string;
+  /** Trim file (in the eval folder) for every grader without its own. None: the default logic. */
+  trim?: string;
   graders: Grader[];
 };
 
-const KNOWN = new Set(["agent", "prompt", "guide", "steps", "model", "graders"]);
+const KNOWN = new Set(["agent", "prompt", "guide", "steps", "model", "guide_model", "guide_reasoning", "trim", "graders"]);
+const GRADER_KEYS = new Set(["name", "command", "trim"]);
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** Load an evaluation. Returns it with every problem found, so validate can list them all. */
@@ -61,19 +69,37 @@ export function loadEvaluation(home: string, name: string): { evaluation?: Evalu
   if (typeof guide !== "boolean") problems.push(`"guide" must be true or false`);
   const steps = fileIn("steps", guide === true);
   const model = text("model", false);
+  const guideModel = text("guide_model", false);
+  const guideReasoning = text("guide_reasoning", false);
+  const trimFile = (value: unknown, where: string) => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || !value.trim()) {
+      problems.push(`${where} must be a file name`);
+      return undefined;
+    }
+    try {
+      loadTrimRules(join(dir, value));
+    } catch (error) {
+      problems.push(`${where}: ${existsSync(join(dir, value)) ? (error as Error).message : `no file ${join(dir, value)}`}`);
+    }
+    return value;
+  };
+  const trim = trimFile(raw.trim, `"trim"`);
 
   const graders: Grader[] = [];
   if (raw.graders !== undefined && !Array.isArray(raw.graders)) problems.push(`"graders" must be a list`);
   for (const [index, entry] of ((Array.isArray(raw.graders) ? raw.graders : []) as unknown[]).entries()) {
     const grader = entry as Partial<Grader>;
+    for (const key of Object.keys(grader ?? {})) if (!GRADER_KEYS.has(key)) problems.push(`graders[${index}]: unknown field "${key}" (known: ${[...GRADER_KEYS].join(", ")})`);
+    const graderTrim = trimFile(grader?.trim, `graders[${index}].trim`);
     if (typeof grader?.name !== "string" || !NAME.test(grader.name)) problems.push(`graders[${index}]: "name" must be a simple name (letters, digits, . _ -)`);
     else if (graders.some((other) => other.name === grader.name)) problems.push(`graders[${index}]: name "${grader.name}" is used twice`);
     if (typeof grader?.command !== "string" || !grader.command.trim()) problems.push(`graders[${index}]: "command" is required`);
-    if (typeof grader?.name === "string" && typeof grader?.command === "string") graders.push({ name: grader.name, command: grader.command });
+    if (typeof grader?.name === "string" && typeof grader?.command === "string") graders.push({ name: grader.name, command: grader.command, trim: graderTrim });
   }
 
   if (problems.length || !agent || !prompt) return { problems };
-  return { evaluation: { name, dir, agent, prompt, guide: guide as boolean, steps, model, graders }, problems };
+  return { evaluation: { name, dir, agent, prompt, guide: guide as boolean, steps, model, guideModel, guideReasoning, trim, graders }, problems };
 }
 
 export function listEvaluations(home: string): string[] {

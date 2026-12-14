@@ -1,0 +1,88 @@
+{
+  "image": "nousresearch/hermes-agent:v1.0.0@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8",
+  "acp": {
+    "native": true,
+    "start": ["acp"]
+  },
+  "container": {
+    "home": "/opt/data",
+    "workspace": "/workspace"
+  },
+  "transcript": {
+    "paths": ["state.db", "state.db-wal", "state.db-shm"],
+    "export": ["hermes", "sessions", "export", "-"],
+    "format": "state.db is SQLite: session metadata, model, system prompt snapshot and full message history (role, content, tool calls, tool results). The export (agent-session/transcript.jsonl) is one JSON object per session, with its metadata and every stored message."
+  },
+  "providers": {
+    "openai": { "name": "openai-api", "key": "OPENAI_API_KEY" },
+    "openai-codex": {
+      "name": "openai-codex",
+      "oauth": {
+        "file": "auth.json",
+        "access": "providers.openai-codex.tokens.access_token",
+        "refresh": "providers.openai-codex.tokens.refresh_token",
+        "set": { "providers.openai-codex.auth_mode": "chatgpt" }
+      }
+    },
+    "anthropic": {
+      "name": "anthropic",
+      "key": "ANTHROPIC_API_KEY",
+      "oauth": {
+        "file": ".anthropic_oauth.json",
+        "access": "accessToken",
+        "refresh": "refreshToken",
+        "expires": "expiresAt"
+      }
+    },
+    "xai": {
+      "name": "xai",
+      "key": "XAI_API_KEY",
+      "oauth": {
+        "name": "xai-oauth",
+        "file": "auth.json",
+        "access": "providers.xai-oauth.tokens.access_token",
+        "refresh": "providers.xai-oauth.tokens.refresh_token",
+        "set": { "providers.xai-oauth.auth_mode": "oauth_device_code" }
+      }
+    },
+    "openrouter": { "name": "openrouter", "key": "OPENROUTER_API_KEY", "oauth": { "as_key": true } },
+    "google": { "name": "gemini", "key": "GEMINI_API_KEY" },
+    "deepseek": { "name": "deepseek", "key": "DEEPSEEK_API_KEY" },
+    "fireworks": { "name": "fireworks", "key": "FIREWORKS_API_KEY" },
+    "huggingface": { "name": "huggingface", "key": "HF_TOKEN" },
+    "meta": { "name": "meta-ai", "key": "MODEL_API_KEY" },
+    "minimax": { "name": "minimax", "key": "MINIMAX_API_KEY" },
+    "minimax-cn": { "name": "minimax-cn", "key": "MINIMAX_CN_API_KEY" },
+    "moonshotai": { "name": "kimi-coding", "key": "KIMI_API_KEY" },
+    "moonshotai-cn": { "name": "kimi-coding-cn", "key": "KIMI_CN_API_KEY" },
+    "kimi-coding": { "name": "kimi-coding", "key": "KIMI_CODING_API_KEY" },
+    "nvidia": { "name": "nvidia", "key": "NVIDIA_API_KEY" },
+    "opencode": { "name": "opencode-zen", "key": "OPENCODE_ZEN_API_KEY" },
+    "opencode-go": { "name": "opencode-go", "key": "OPENCODE_GO_API_KEY" },
+    "vercel-ai-gateway": { "name": "ai-gateway", "key": "AI_GATEWAY_API_KEY" },
+    "xiaomi": { "name": "xiaomi", "key": "XIAOMI_API_KEY" },
+    "zai": { "name": "zai", "key": "GLM_API_KEY" }
+  },
+  "model": {
+    "acp_value": "{provider}:{model}"
+  },
+  "notes": [
+    "Providers: the overlap of pi-ai 1.8.0's providers and Hermes v1.0.0's (hermes_cli/auth.py _REGISTRY_ROWS and plugins/model-providers/). Left out: amazon-bedrock and google-vertex (cloud credentials, not keys), groq, together, mistral, cerebras (Hermes reaches them only as custom endpoints), github-copilot (not in v1.0.0), and pi-ai providers Hermes lacks.",
+    "Google (Gemini) left Hermes's core in v1.0.0: it is the catalog plugin `google` (hermes_cli/left_core_migration/rows.py), not in the image. Plugins install into the home (<home>/plugins), so install it into the template home (`hermes plugins install google`) for `google/<model>` runs; without it Hermes doesn't offer Gemini models and validate's ACP model check fails. Hermes would also try to install it at agent start when GEMINI_API_KEY is set (security.allow_lazy_installs, on by default), from the network, in every run's fresh home copy. Its Google AI Ultra sign-in has no pi-ai login, so only the API key applies.",
+    "OAuth entries assume Hermes presents the same app's client ID as pi-ai's login (checked for v1.0.0: Codex, Claude Code and xAI IDs match; OpenRouter's login yields a key). Recheck when upgrading Hermes.",
+    "Anthropic OAuth: Hermes's own logins live in .anthropic_oauth.json (agent/anthropic_credentials.py) and are seeded into its credential pool. Anthropic restricts Claude subscription use outside Claude Code.",
+    "xAI: Hermes calls the OAuth login a separate provider, `xai-oauth`; the API key belongs to `xai`.",
+    "kimi-coding: Hermes's kimi-coding defaults to api.moonshot.ai and accepts KIMI_CODING_API_KEY; whether it routes a Kimi coding-plan key to api.kimi.com is unchecked.",
+    "API keys must not be set in the template home's .env: Hermes loads <home>/.env over the process environment.",
+    "Docs: website/docs in the Hermes repo (user-guide/features/acp.md, docker.md, configuration.md, configuring-models.md, sessions.md, which-file-does-what.md, reference/environment-variables.md).",
+    "The image's entrypoint is s6 /init, which the docs say not to bypass; evalh keeps every image's entrypoint and passes `acp` to it.",
+    "`hermes acp` is a viewer: the agent runs in a gateway daemon that Hermes starts on demand inside the container. The daemon inherits the environment, so API keys passed as variables reach it.",
+    "ACP sessions use the `hermes-acp` toolset, not your production one. To match production, set `platform_toolsets.acp` in the template's config.yaml.",
+    "ACP permission requests go to the client; evalh approves them, so `approvals.mode` doesn't block a run.",
+    "Version: `image` is the only pin: the Docker Hub release tag (v1.0.0, 2026-12-08) for people, the digest for Docker. The docs don't name versions. To upgrade, see the README's Upgrading Hermes.",
+    "The container's hermes user is UID 10000. Set HERMES_UID and HERMES_GID to your user and group IDs in the local Dockerfile; Hermes switches to them at start, so files in the home copy and workspace stay yours.",
+    "Model over ACP: Hermes offers a `model` config option whose values are `<hermes provider>:<model>` (acp_adapter/model_catalog.py, encode_model_choice). evalh sets the model there only, not in config.yaml. Checked 2026-12-11 with the openai-codex login: openai-codex:gpt-6.1-sol is listed right after session/new (18 Codex models plus auto), unchanged after 20 s and 40 s. With no model chosen, Hermes defaults to auto:anthropic/claude-opus-4.6, so the ACP choice is required. A model newer than Hermes's catalog may still need account discovery; validate reports it as not offered.",
+    "System prompt: SOUL.md in the home is the agent's identity, slot #1 of the system prompt; Hermes adds its own parts after it. With none, Hermes writes its default SOUL.md at start (website/docs/user-guide/which-file-does-what.md, docker/stage2-hook.sh).",
+    "The image sets HERMES_WRITE_SAFE_ROOT=/opt/data, which denies writes outside the home. The base Dockerfile adds /workspace to it; without that, Hermes builds its work in the home, which evalh deletes after the run."
+  ]
+}

@@ -1,0 +1,5 @@
+# Secrets and run output: never commit these if you put this folder in git.
+.env
+auth.json
+*.lock
+runs/

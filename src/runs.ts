@@ -27,7 +27,8 @@ export type RunRecord = {
   created: string;
   evalh: string;
   evaluation_dir: string;
-  agent: { name: string; versions: Record<string, string>; start: string[]; image?: string; image_id?: string; local_dockerfile: boolean };
+  /** pin: the profile's image (tag and digest). versions: older runs only. image/image_id: what was built. */
+  agent: { name: string; pin?: string; versions?: Record<string, string>; start: string[]; image?: string; image_id?: string; local_dockerfile: boolean };
   model?: string;
   user: { kind: "guide"; model: string; reasoning?: string } | { kind: "human" };
   graders: { name: string; command: string }[];

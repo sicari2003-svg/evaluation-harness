@@ -1,4 +1,4 @@
-# Agent contract (draft)
+# Agent contract
 
 What evalh needs to know about an agent harness to run it. Each agent in `agents/<name>/`
 fills in these facts in `profile.json`. evalh is general: it reads the facts and does the
@@ -9,18 +9,19 @@ your machine, no prompts. Your own setup lives outside the repo (see "Your local
 
 ## What evalh does with a profile
 
-For each run:
+For each run (and for the handshake in `evalh validate`):
 
 1. Build the image: the profile's base `Dockerfile`, then your local Dockerfile on top (if any).
-2. Copy your template home folder into the run folder. The template is never written to,
-   so parallel runs never share a home and nothing carries over from one run to the next.
-3. Put the login in: API keys as environment variables; an OAuth login written into the home copy
-   in the agent's format (see "Logins").
-4. Start the container with the home copy and the workspace mounted, and run the start command.
-5. Set the model: in the home copy's config file before the start (see "Model"), or over ACP after it.
-   Then talk to the agent over ACP.
-6. After the run: keep the transcript files, save a refreshed OAuth login back to your login store,
-   delete the rest of the home copy.
+2. Copy your template home folder (`<home>/agents/<name>/home/`) to a fresh folder. The template
+   is never written to, so parallel runs never share a home and nothing carries over between runs.
+3. Put the logins in: API keys as environment variables; an OAuth login written into the home copy
+   in the agent's format (see "Providers and logins").
+4. Write the evaluation's model into the home copy's config file, if the profile says how (see "Model").
+5. Start the container with the home copy and the workspace mounted, and run the start command.
+   Talk to the agent over ACP. If the agent offers a model choice over ACP, evalh sets the model
+   there too, which also checks that the agent has it.
+6. After the run: copy the transcript files into the run's `agent-session/` (at the same paths as in
+   the home), save a refreshed OAuth login back to the store, delete the home copy.
 
 ## The facts
 
@@ -31,8 +32,8 @@ is the documentation. Gathering facts never needs a test run.
 
 | Fact | Meaning |
 |---|---|
-| `version` | The pinned version of the agent (and of the adapter, if it has one) |
-| `Dockerfile` | A base image with the agent installed at the pinned version, nothing else |
+| `image` | The agent's published image, pinned by tag and digest: `<name>:<tag>@sha256:<digest>`. The only place the agent's version is set. The tag is for people (match production to it); Docker uses the digest, so a re-pushed tag changes nothing. Each run records it. |
+| `Dockerfile` | The base image: `ARG AGENT_IMAGE` and `FROM ${AGENT_IMAGE}` (evalh passes `image`), plus only what evalh needs to run it (for example, letting the agent write in `container.workspace`). It names no version itself. |
 
 ### ACP
 
@@ -45,76 +46,118 @@ is the documentation. Gathering facts never needs a test run.
 
 | Fact | Meaning |
 |---|---|
-| `container.user` | The user the agent runs as. Files it writes must come out owned by you. |
-| `container.home` | The agent's home folder (settings, memories, sessions), where the home copy is mounted |
+| `container.home` | The agent's home folder (settings, logins, sessions), where the home copy is mounted |
 | `container.workspace` | Where the agent works; the run's `workspace/` is mounted here |
+
+evalh always keeps the image's own entrypoint and passes `acp.start` to it as arguments
+(`docker run <image> <acp.start...>`). If an image's entrypoint doesn't run its arguments, the
+agent's Dockerfile replaces it with an `ENTRYPOINT` line.
+
+The agent must run as your user, or the files it writes in the home copy and workspace aren't
+yours. Your user ID differs between machines, so this is set in your local Dockerfile, not the
+profile. The profile's notes say how for each agent.
 
 ### Transcript
 
 | Fact | Meaning |
 |---|---|
-| `transcript.paths` | Files or folders in the home that hold the agent's record of the conversation. Kept after the run; the rest of the home copy is deleted. |
-| `transcript.format` | What they are, for whoever writes graders (for example "JSONL, one event per line" or "SQLite, sessions and messages tables") |
+| `transcript.paths` | Files or folders in the home that hold the agent's record of the conversation, kept in `agent-session/` after the run. The rest of the home copy is deleted. |
+| `transcript.format` | What they are, for whoever writes graders (for example "JSONL, one event per line" or "SQLite") |
+| `transcript.export` | Optional. A command, run in the agent's image, that writes the transcript to stdout in the agent's own format. evalh saves it as `agent-session/transcript.jsonl`; graders read it as is. |
 
-### Logins
+When the profile has `export`, evalh runs it at the end of every run that started the agent:
+with `docker exec` in the agent's container while it still runs, or, if the container is already
+gone (a crash, `evalh stop`, Ctrl-C), in a new container on the saved home copy, with the command
+as its entrypoint (the image's own entrypoint would start the agent's services, and their messages
+would end up in the transcript). Both run as your user, like the agent, so they can read the home
+copy. The run log says which one produced the export, or why neither did; the `paths` files are
+kept either way. `evalh validate` runs the export at the end of its handshake.
 
-Logins live in one place: your evalh login store (`evalh login <provider>`), shared by the
-guide, the graders and the agents. Its format is pi-ai's.
+### Providers and logins
+
+Logins live in one place, the evalh home: OAuth logins in `auth.json` (filled with
+`evalh login <provider>`) and API keys in `.env`, shared by the guide, the graders and the
+agents. `auth.json` uses pi-ai's format.
+
+`providers` lists the providers the agent and pi-ai both have, keyed by pi-ai's name (the name an
+evaluation's `model` uses, e.g. `openai-codex/gpt-6.1-sol`). Providers outside that overlap can't be
+used through evalh. Each entry:
 
 | Fact | Meaning |
 |---|---|
-| `keys` | Environment variable per provider, e.g. `{"openai": "OPENAI_API_KEY"}`. evalh passes API keys this way. |
-| `keys_overridden_by` | Files in the home that would override those variables (Hermes: `.env`). The template must not set the keys there. |
-| `oauth.file` | The agent's OAuth login file, relative to its home, e.g. `auth.json` |
-| `oauth.providers` | Per provider (pi-ai's provider id): the agent's client ID, and where each token goes in the file (see below) |
+| `name` | The agent's name for the provider, e.g. `openai-api` for pi-ai's `openai` |
+| `key` | The environment variable the agent reads the provider's API key from, if it takes one. evalh reads the key from `.env` (by pi-ai's name, e.g. `OPENAI_API_KEY`) and passes it under this name. |
+| `oauth` | If the agent takes pi-ai's OAuth login for the provider: how (below) |
+| `oauth.file` | The file in the home the agent keeps this login in (each provider can have its own) |
+| `oauth.access`, `oauth.refresh` | Key paths of the tokens in that file |
+| `oauth.expires` | Optional: key path of the expiry time (milliseconds). Without it, evalh reads the expiry from the token when it's a JWT. |
+| `oauth.set` | Optional: fixed values the agent needs next to the tokens |
+| `oauth.name` | Optional: the agent's name for the provider when it runs on this login, if it differs from `name` (Hermes: `xai-oauth` vs `xai`) |
+| `oauth.as_key` | `true` instead of the above when pi-ai's login is really an API key (OpenRouter): the token is passed in `key` |
 
-An OAuth token can only be used by an app with the same client ID as the one that created it.
-evalh writes a login into the agent's file only when the profile has that provider and the
-client IDs match. Otherwise the run stops with an error before it starts.
-
-Where each token goes is a key path in the JSON file. For Hermes and OpenAI Codex, for example:
+For Hermes and OpenAI Codex:
 
 ```json
-"oauth": {
-  "file": "auth.json",
-  "providers": {
-    "openai-codex": {
-      "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
-      "access": "providers.openai-codex.tokens.access_token",
-      "refresh": "providers.openai-codex.tokens.refresh_token",
-      "expires": null,
-      "set": { "providers.openai-codex.auth_mode": "chatgpt" }
-    }
+"openai-codex": {
+  "name": "openai-codex",
+  "oauth": {
+    "file": "auth.json",
+    "access": "providers.openai-codex.tokens.access_token",
+    "refresh": "providers.openai-codex.tokens.refresh_token",
+    "set": { "providers.openai-codex.auth_mode": "chatgpt" }
   }
 }
 ```
 
-`access` and `refresh` are required. `expires` is the path of the expiry time, or `null` if the
-agent doesn't store one (evalh then reads it from the token when it is a JWT). `set` lists fixed
-values the agent needs next to the tokens.
+**Client IDs.** An OAuth login only works for the app (client ID) it was made for, and a harness
+refreshes it as the app it presents itself as. Listing `oauth` for a provider means: the agent
+presents the same app's client ID as pi-ai's login (Codex's for `openai-codex`, Claude Code's for
+`anthropic`). Check that in the agent's source when writing the entry, and again when upgrading
+the agent; evalh doesn't track client IDs. A stored login with a `clientId` field of its own was
+made for this install only (pi-ai registered a client at login), so evalh never gives it to an
+agent.
+
+Which logins the agent gets:
+
+- With a model whose provider has a usable OAuth login in the store and an `oauth` entry: that
+  login only, and no API keys, so the agent can't fall back to paying by key.
+- Otherwise, that provider's API key only.
+- Without a model: every OAuth login the agent takes and every API key it knows.
 
 A run using an OAuth login holds a lock on it: a refresh in one run would cancel the token
 in another. After the run evalh reads the tokens back from the same paths and saves them to
 the store.
 
+API keys must not be set in the agent's own files in the template home (Hermes: its `.env`), or
+they override the ones evalh passes. Say so in `notes`.
+
 ### Model
 
 | Fact | Meaning |
 |---|---|
-| `model.file` | The agent's config file, relative to its home, e.g. `config.yaml`. JSON or YAML. |
-| `model.key` | The key path that holds the model, e.g. `model.default` |
-| `model.format` | How the agent names models, if not the same as the evaluation's `model`, e.g. `{provider}/{model}` |
+| `model.acp_value` | How the agent names the model in its ACP model choice, if not the evaluation's `provider/model`: a template with `{provider}` and `{model}`, e.g. `{provider}:{model}` |
+| `model.file` | Only for an agent with no model choice over ACP: its config file, relative to its home. JSON, or YAML for `.yaml`/`.yml` (comments are kept). |
+| `model.set` | With `model.file`: key paths and the values to write, with `{provider}` (the agent's name, from `providers`) and `{model}` from the evaluation's `provider/model` |
 
-If the profile has `model.file` and `model.key`, evalh writes the evaluation's model there in the
-home copy before the agent starts. If not, it sets the model over ACP, when the agent offers a
-model config option. If neither is possible, an evaluation with a `model` can't run with this agent.
+ACP is the way evalh sets the model: when the agent offers a model choice (an option with
+category or id `model`), evalh selects the model there before the first message, which also
+checks that the agent has it. Add `model.file` and `model.set` only for an agent that offers no
+such choice, or that doesn't list a model it can run; evalh then writes the model into the config
+file before the agent starts, and a model missing from the ACP list is only noted. With neither,
+an evaluation with a `model` can't run with this agent.
+
+### Notes
+
+`notes` is a list of anything else worth knowing: which docs the facts came from, gaps, and
+differences from a production setup.
 
 ## Your local setup (not in the repo)
 
 ```
 <home>/agents/<name>/
-  Dockerfile   optional: extra software on top of the base image (starts with ARG BASE / FROM ${BASE})
-  home/        the template home folder: your production config, prompt, skills, memories
+  Dockerfile   optional: your user ID and extra software on top of the base image
+               (starts with ARG BASE / FROM ${BASE})
+  home/        optional: the template home folder: your production config, prompt, skills, memories
 ```
 
 Logins stay in your evalh login store, never in the template.

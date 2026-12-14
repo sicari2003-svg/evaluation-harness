@@ -2,7 +2,7 @@
 # A local <home>/agents/pi/Dockerfile can build on this (FROM ${BASE}) to match a
 # production setup: system prompt, AGENTS.md, extensions, tools like python3.
 #
-# Never put credentials in an image. Each run mounts a copy of the eval login.
+# Never put credentials in an image. evalh writes logins into each run's home copy.
 FROM node:24-bookworm-slim
 
 # Pinned, so an upstream release can't silently change results. Keep profile.json in step.
@@ -20,11 +20,9 @@ COPY adapter/package.json adapter/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
 COPY adapter/adapter.ts ./
 
-# /workspace: the agent's files. /sessions: Pi's session files (the transcript).
-# Both are mounted from the run folder. Pi's config folder is created here, owned by
-# node, so mounting the login file into it doesn't make Docker create it as root.
-RUN mkdir -p /workspace /sessions /home/node/.pi/agent \
-    && chown -R node:node /workspace /sessions /home/node/.pi
+# /workspace: the agent's files. /home/node/.pi/agent: Pi's home (settings, logins, sessions).
+# evalh mounts the run's workspace and home copy over them.
+RUN mkdir -p /workspace /home/node/.pi/agent \
+    && chown -R node:node /workspace /home/node/.pi
 USER node
 WORKDIR /workspace
-ENV PI_SESSION_DIR=/sessions
