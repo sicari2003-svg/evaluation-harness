@@ -10,7 +10,8 @@ import { loadEvaluation } from "./evaluation.ts";
 import { askGuide, guideInstructions, type Exchange } from "./guide.ts";
 import { planLogins, prepareHome, type AgentHome } from "./home.ts";
 import { checkModel, makeModels } from "./models.ts";
-import { newRunDir, readRun, readStatus, runRef, setStatus, writeJson, type RunRecord } from "./runs.ts";
+import { beginGrading, endGrading, queueRun, RunControl, runState, type Asker } from "./control.ts";
+import { newRunDir, readRun, runRef, writeJson, type RunRecord } from "./runs.ts";
 import { loadTrimRules, logTexts, trimTranscript } from "./trim.ts";
 
 export const CONTINUE = "Pick up where you left off.";
@@ -30,8 +31,8 @@ export type RunOptions = {
 /** How a run talks to whoever is watching: the terminal, or (detached) log.txt and evalh answer. */
 export type IO = {
   say(text: string): void;
-  /** Ask a question. Returns the answer, "" for just Enter, or null to stop. */
-  ask(question: string): Promise<string | null>;
+  /** Ask a person a question (see Asker). */
+  ask: Asker;
 };
 
 /** Check everything and create the run folder. Nothing is started yet. */
@@ -87,7 +88,7 @@ export async function prepareRun(config: Config, options: RunOptions): Promise<s
     grade: options.grade,
   };
   writeJson(join(dir, "run.json"), record);
-  setStatus(dir, { state: "queued", turn: 0 });
+  queueRun(dir);
   return dir;
 }
 
@@ -101,28 +102,21 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
   const profile = loadProfile(record.agent.name);
   const log = runLog(dir);
   const say = logged(log, io);
-  setStatus(dir, { state: "building", pid: process.pid });
+  const control = new RunControl(dir, io.ask);
+  control.claim();
+  control.set({ state: "building" });
 
   const container = containerName(dir);
   let agent: Agent | undefined;
-  let stopping = false;
   let home: AgentHome | undefined;
   let image = "";
-
-  // A stop also answers any open question with "stop": a detached run's question would otherwise
-  // wait for an answer.json that never comes.
-  let stopRequested!: () => void;
-  const stopped = new Promise<null>((done) => (stopRequested = () => done(null)));
-  const ask = (question: string) => Promise.race([io.ask(question), stopped]);
-  const onSignal = () => {
-    if (stopping) return;
-    stopping = true;
-    stopRequested();
+  // A stop (evalh stop, Ctrl-C) removes the agent's container, which ends a turn in progress; a
+  // question waiting for an answer gets stop from run control.
+  const stopping = () => control.stopRequested.aborted;
+  control.stopRequested.addEventListener("abort", () => {
     say("Stopping: evalh stop or Ctrl-C");
     exec("docker", ["rm", "-f", container]).catch(() => {});
-  };
-  process.on("SIGTERM", onSignal);
-  process.on("SIGINT", onSignal);
+  });
 
   let ended: "done" | "stopped" | "error" = "error";
   let reason = "";
@@ -138,10 +132,10 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
     const missing = planLogins(config, profile, record.model).missing;
     if (missing) say(`Note: ${missing}. Starting anyway, in case the agent has a login of its own.`);
     home = await prepareHome(config, profile, record.model, runRef(dir), (held) => {
-      setStatus(dir, { state: "waiting", reason: `the OAuth login is in use by ${held.note}` });
+      control.set({ state: "waiting", reason: `the OAuth login is in use by ${held.note}` });
       say(`Waiting for ${held.note} to finish (it uses the same OAuth login)`);
     });
-    if (stopping) throw new StopError();
+    if (stopping()) throw new StopError();
 
     const opening = readFileSync(join(dir, "settings", "prompt.md"), "utf8").trim();
     const guide =
@@ -154,7 +148,7 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
         : undefined;
     if (guide) writeFileSync(join(dir, "settings", "guide-instructions.md"), guide.instructions);
 
-    setStatus(dir, { state: "running", reason: undefined });
+    control.set({ state: "running", reason: undefined });
     say(`Run ${runRef(dir)}: ${record.eval} with ${profile.name}${record.model ? ` (${record.model})` : ""}, user: ${guide ? `guide ${guide.model}` : "you"}`);
     const [command, args] = test?.agentCommand ?? ["docker", dockerRunArgs(profile, image, container, { workspace: join(dir, "workspace"), home: home.dir, env: Object.keys(home.env) })];
     agent = new Agent(command, args, {
@@ -182,33 +176,31 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
     say(`── user (prompt) ──\n${opening}`);
 
     for (let turn = 1; ; turn++) {
-      setStatus(dir, { state: "running", turn });
+      control.set({ state: "running", turn });
       let result;
       try {
         result = await agent.turn(session.sessionId, message, (update) => {
           if (update.sessionUpdate === "tool_call") say(`   · ${update.title}`);
         });
       } catch (error) {
-        if (stopping) throw new StopError();
+        if (stopping()) throw new StopError();
         // Not for the guide: after a usage limit, every message fails until the limit resets.
         const problem = (error as Error).message;
         say(`The agent stopped with an error: ${problem}`);
         if ((error as Error).message.includes("exited")) throw error;
-        setStatus(dir, { state: "paused" });
-        const reply = await ask(`The agent stopped with an error: ${problem}\nEnter sends "${CONTINUE}"; or type a message to send instead, or stop.`);
+        const reply = await control.ask(`The agent stopped with an error: ${problem}\nEnter sends "${CONTINUE}"; or type a message to send instead, or stop.`);
         if (reply === null) throw new StopError("stopped after an agent error");
         message = reply || CONTINUE;
         history.push({ from: "user", text: message, note: "sent by the person running the test, after an agent error" });
         continue;
       }
-      if (stopping || result.stopReason === "cancelled") throw new StopError();
+      if (stopping() || result.stopReason === "cancelled") throw new StopError();
       const text = result.text || "(The agent stopped without writing a message.)";
       say(`── agent (${result.stopReason}) ──\n${text}`);
       history.push({ from: "agent", text });
 
       if (!guide) {
-        setStatus(dir, { state: "paused" });
-        const reply = await ask(`Your reply (done: end and grade, stop: end without grading)`);
+        const reply = await control.ask(`Your reply (done: end and grade, stop: end without grading)`);
         if (reply === null || reply.toLowerCase() === "stop") throw new StopError("stopped by you");
         if (reply.toLowerCase() === "done") {
           ended = "done";
@@ -227,11 +219,9 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
           answer = await askGuide(guide.models, guide.model, guide.reasoning, guide.instructions, history);
           break;
         } catch (error) {
-          if (stopping) throw new StopError();
-          setStatus(dir, { state: "paused" });
-          const reply = await ask(`The guide call failed: ${(error as Error).message}\nEnter tries again; stop ends the run.`);
+          if (stopping()) throw new StopError();
+          const reply = await control.ask(`The guide call failed: ${(error as Error).message}\nEnter tries again; stop ends the run.`);
           if (reply === null || reply.toLowerCase() === "stop") throw new StopError("stopped after a guide error");
-          setStatus(dir, { state: "running" });
         }
       }
       say(`   [guide note] ${answer.note}`);
@@ -269,12 +259,11 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
     }
     // Keep the transcript, save a refreshed OAuth login back to the store, delete the home copy.
     for (const note of (await home?.finish(join(dir, "agent-session")).catch((error) => [`agent home cleanup failed: ${error.message}`])) ?? []) say(note);
-    process.off("SIGTERM", onSignal);
-    process.off("SIGINT", onSignal);
+    control.release();
   }
 
   say(`Run ended (${ended}): ${reason}`);
-  setStatus(dir, { state: ended, ended, reason });
+  control.set({ state: ended, ended, reason });
   if (ended === "done" && record.grade && record.graders.length) await runGraders(config, dir, io);
   else if (ended !== "done" && record.graders.length) say(`Not graded, since the run didn't finish. To grade it anyway: evalh grade ${runRef(dir)}`);
   say(`Saved in ${dir}`);
@@ -325,9 +314,8 @@ export async function runGraders(config: Config, dir: string, io: IO) {
   const { evaluation, problems } = loadEvaluation(config.home, record.eval);
   if (!evaluation) throw new Error(`${record.eval}: ${problems.join("; ")}`);
   const say = logged(runLog(dir), io);
-  const before = readStatus(dir);
-  setStatus(dir, { state: "grading" });
-  const results: Record<string, number | null> = { ...(before?.graders ?? {}) };
+  beginGrading(dir);
+  const results: Record<string, number | null> = { ...(runState(dir)?.graders ?? {}) };
   for (const grader of evaluation.graders) {
     const gradeDir = join(dir, "grades", grader.name);
     rmSync(gradeDir, { recursive: true, force: true });
@@ -376,5 +364,5 @@ export async function runGraders(config: Config, dir: string, io: IO) {
     results[grader.name] = code;
     if (code !== 0) say(`grader ${grader.name} failed (exit ${code}); see ${join(gradeDir, "log.txt")}`);
   }
-  setStatus(dir, { state: before?.state && before.state !== "grading" ? before.state : "done", graders: results });
+  endGrading(dir, results);
 }

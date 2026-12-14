@@ -12,7 +12,8 @@ import { parseAnswer } from "../src/guide.ts";
 import { tryLock } from "../src/lock.ts";
 import { logTexts, parseTrimRules, trimTranscript } from "../src/trim.ts";
 import { executeRun, prepareRun, runGraders } from "../src/run.ts";
-import { findRun, readStatus, runRef } from "../src/runs.ts";
+import { RunControl, runState } from "../src/control.ts";
+import { findRun, runRef } from "../src/runs.ts";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fake-agent.js");
 const temp = () => mkdtempSync(join(tmpdir(), "evalh-test-"));
@@ -83,6 +84,13 @@ test("locks: one holder at a time, stale locks are taken over", () => {
   assert.ok("release" in tryLock(file, "run C"));
 });
 
+test("a lock whose holder's pid now belongs to another user's process is taken over", { skip: process.getuid?.() === 0 && "runs as root" }, () => {
+  const file = join(temp(), "x.lock");
+  // pid 1 is root's: evalh runs as you, so a lock naming it was left by a process that is gone.
+  writeFileSync(file, JSON.stringify({ pid: 1, note: "reused pid", since: "" }));
+  assert.ok("release" in tryLock(file, "run D"));
+});
+
 test("a whole run with a human user: agent error, continue, done, graders", async () => {
   const home = temp();
   writeFileSync(join(home, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "not-a-real-key" } }), { mode: 0o600 });
@@ -101,7 +109,7 @@ test("a whole run with a human user: agent error, continue, done, graders", asyn
   const said: string[] = [];
   await executeRun(config, dir, { say: (text) => said.push(text), ask: async (question) => (asked.push(question), answers.shift() ?? null) }, { agentCommand: [process.execPath, [FAKE]] });
 
-  const status = readStatus(dir)!;
+  const status = runState(dir)!;
   assert.equal(status.state, "done", JSON.stringify(status));
   assert.equal(status.graders?.check, 0);
   assert.equal(asked.length, 3);
@@ -134,7 +142,7 @@ test("a whole run with a human user: agent error, continue, done, graders", asyn
   );
   const notes: string[] = [];
   await runGraders(config, dir, { say: (text) => notes.push(text), ask: async () => null });
-  assert.deepEqual(readStatus(dir)!.graders, { check: 0, a: 0, b: 0 });
+  assert.deepEqual(runState(dir)!.graders, { check: 0, a: 0, b: 0 });
   assert.ok(!readFileSync(join(dir, "grades", "a", "output.txt"), "utf8").includes("x x"), "the evaluation's trim file dropped the tool output");
   assert.ok(readFileSync(join(dir, "grades", "b", "output.txt"), "utf8").includes("x ".repeat(1999)), "grader b's own file (a big budget) kept it");
   assert.match(readFileSync(join(dir, "grades", "a", "trim-report.txt"), "utf8"), /Rules: trim\.json/);
@@ -397,8 +405,14 @@ test("grader output and failures go to log.txt, also when nobody watches the run
     { name: "ok", command: "echo graded-line" },
     { name: "broken", command: "exit 3" },
   ]);
+  // Only a run that has ended is graded.
+  const run = new RunControl(dir, async () => null);
+  run.set({ state: "building" });
+  run.set({ state: "running", turn: 1 });
+  run.set({ state: "done", ended: "done", reason: "you ended the conversation" });
   // A detached run's IO: everything it says is dropped.
   await runGraders(config, dir, { say: () => {}, ask: async () => null });
+  assert.equal(runState(dir)!.state, "done", "grading returns the run to done");
   const log = readFileSync(join(dir, "log.txt"), "utf8");
   assert.match(log, /graded-line/);
   assert.match(log, /grader broken failed \(exit 3\)/);
@@ -421,6 +435,6 @@ test("a stop request ends a run that is paused waiting for an answer", { timeout
   await executeRun(config, dir, io, { agentCommand: [process.execPath, [FAKE]] });
   assert.equal(asked.length, 1);
   assert.match(asked[0], /usage limit reached/);
-  const status = readStatus(dir)!;
+  const status = runState(dir)!;
   assert.equal(status.state, "stopped", JSON.stringify(status));
 });

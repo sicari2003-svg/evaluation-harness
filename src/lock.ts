@@ -5,12 +5,14 @@ import { dirname } from "node:path";
 
 export type LockInfo = { pid: number; note: string; since: string };
 
-function alive(pid: number): boolean {
+/** Whether a process is still there. EPERM means the pid now belongs to another user's process:
+ *  evalh always runs as you, so whatever held that pid is gone. */
+export function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+  } catch {
+    return false;
   }
 }
 

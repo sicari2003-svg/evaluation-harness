@@ -3,23 +3,6 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { runsDir, type Config } from "./config.ts";
 
-export type State = "queued" | "building" | "waiting" | "running" | "paused" | "grading" | "done" | "stopped" | "error";
-export const FINAL: State[] = ["done", "stopped", "error"];
-
-export type Status = {
-  state: State;
-  /** Why the run is in this state, e.g. "the guide answered done". */
-  reason?: string;
-  turn: number;
-  pid?: number;
-  /** While paused: the question waiting for an answer (evalh answer). */
-  question?: string;
-  /** How the conversation ended: "done" means it reached the end and can be graded. */
-  ended?: "done" | "stopped" | "error";
-  graders?: Record<string, number | null>;
-  updated: string;
-};
-
 export type RunRecord = {
   eval: string;
   run: string;
@@ -44,16 +27,6 @@ export function writeJson(file: string, value: unknown) {
 
 export const readJson = <T>(file: string): T => JSON.parse(readFileSync(file, "utf8"));
 export const readRun = (dir: string) => readJson<RunRecord>(join(dir, "run.json"));
-export const readStatus = (dir: string): Status | undefined => (existsSync(join(dir, "status.json")) ? readJson<Status>(join(dir, "status.json")) : undefined);
-
-export function setStatus(dir: string, change: Partial<Status>) {
-  const current = readStatus(dir) ?? { state: "queued", turn: 0, updated: "" };
-  const next = { ...current, ...change, updated: new Date().toISOString() };
-  if (next.state !== "paused") delete next.question;
-  writeJson(join(dir, "status.json"), next);
-  return next;
-}
-
 /** A new, unique run folder name. */
 export function newRunDir(config: Config, evalName: string, label?: string, index?: number) {
   const now = new Date();

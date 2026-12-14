@@ -12,7 +12,8 @@ import { modelValues, planLogins, prepareHome, viaOAuth } from "./home.ts";
 import { listEvaluations, loadEvaluation } from "./evaluation.ts";
 import { checkModel, decide, llm, login, makeModels, readLogins } from "./models.ts";
 import { executeRun, prepareRun, runGraders, type IO } from "./run.ts";
-import { FINAL, findRun, listRuns, readJson, readRun, readStatus, runRef, setStatus, writeJson } from "./runs.ts";
+import { answerRun, detachedAsker, FINAL, recordProcess, runState, stopRun } from "./control.ts";
+import { findRun, listRuns, readRun, runRef, writeJson } from "./runs.ts";
 import { loadTrimRules, logTexts, trimTranscript } from "./trim.ts";
 
 const HELP = `evalh: run evaluations of AI agents
@@ -90,11 +91,11 @@ async function readInput(path: string | boolean | undefined): Promise<string> {
 function terminalIO(): IO {
   return {
     say: (text) => console.log(text),
-    ask: async (question) => {
+    ask: async (question, stop) => {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
       try {
         console.log(`\n>>> ${question}`);
-        const answer = (await rl.question("> ")).trim();
+        const answer = (await rl.question("> ", { signal: stop })).trim();
         return answer.toLowerCase() === "stop" ? null : answer;
       } catch {
         return null; // stdin closed
@@ -109,20 +110,7 @@ function terminalIO(): IO {
 function detachedIO(dir: string): IO {
   return {
     say: () => {}, // executeRun already writes everything to log.txt
-    ask: async (question) => {
-      const file = join(dir, "answer.json");
-      rmSync(file, { force: true });
-      setStatus(dir, { state: "paused", question });
-      for (;;) {
-        await new Promise((done) => setTimeout(done, 2000));
-        if (existsSync(file)) {
-          const answer = readJson<{ text?: string; stop?: boolean }>(file);
-          rmSync(file, { force: true });
-          setStatus(dir, { state: "running" });
-          return answer.stop ? null : (answer.text ?? "");
-        }
-      }
-    },
+    ask: detachedAsker(dir),
   };
 }
 
@@ -130,7 +118,7 @@ function startWorker(config: Config, dir: string) {
   const out = openSync(join(dir, "log.txt"), "a");
   const child = spawn(join(REPO, "bin", "evalh"), ["_worker", dir], { detached: true, stdio: ["ignore", out, out] });
   child.unref();
-  setStatus(dir, { pid: child.pid });
+  recordProcess(dir, child.pid!);
 }
 
 async function cmdRun(config: Config, args: string[]) {
@@ -175,11 +163,10 @@ async function cmdRun(config: Config, args: string[]) {
 
 async function cmdStatus(config: Config, args: string[]) {
   const { values, positionals } = parse(args, {});
-  const dirs = positionals.length ? positionals.map((ref) => findRun(config, ref)) : listRuns(config).filter((dir) => !FINAL.includes(readStatus(dir)?.state ?? "done"));
+  const dirs = positionals.length ? positionals.map((ref) => findRun(config, ref)) : listRuns(config).filter((dir) => !FINAL.includes(runState(dir)?.state ?? "done"));
   const rows = dirs.map((dir) => {
-    const status = readStatus(dir);
-    const gone = status && !FINAL.includes(status.state) && status.pid !== undefined && !alive(status.pid);
-    return { run: runRef(dir), ...status, ...(gone ? { note: "its process is gone; the run was interrupted" } : {}) };
+    const status = runState(dir);
+    return { run: runRef(dir), ...status, ...(status?.interrupted ? { note: "its process is gone; the run was interrupted" } : {}) };
   });
   print(rows, values.json, () =>
     rows.length
@@ -190,21 +177,15 @@ async function cmdStatus(config: Config, args: string[]) {
   );
 }
 
-function alive(pid: number) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function cmdAnswer(config: Config, args: string[]) {
   const { positionals, values } = parse(args, { stop: { type: "boolean" } });
   if (!positionals.length) throw new Error("Usage: evalh answer <run> [<text>] [--stop]");
   const dir = findRun(config, positionals[0]);
-  if (readStatus(dir)?.state !== "paused") throw new Error(`${runRef(dir)} isn't waiting for an answer`);
-  writeJson(join(dir, "answer.json"), values.stop ? { stop: true } : { text: positionals.slice(1).join(" ") });
+  try {
+    answerRun(dir, values.stop ? { stop: true } : { text: positionals.slice(1).join(" ") });
+  } catch (error) {
+    throw new Error(`${runRef(dir)}: ${(error as Error).message}`);
+  }
   console.log("Sent.");
 }
 
@@ -212,15 +193,13 @@ async function cmdStop(config: Config, args: string[]) {
   const { positionals } = parse(args, {});
   if (positionals.length !== 1) throw new Error("Usage: evalh stop <run>");
   const dir = findRun(config, positionals[0]);
-  const status = readStatus(dir);
-  if (!status || FINAL.includes(status.state)) throw new Error(`${runRef(dir)} isn't running`);
-  if (status.pid && alive(status.pid)) {
-    process.kill(status.pid, "SIGTERM");
-    console.log(`Asked ${runRef(dir)} to stop.`);
-  } else {
-    setStatus(dir, { state: "stopped", ended: "stopped", reason: "stopped after its process was gone" });
-    console.log(`${runRef(dir)}'s process was gone; marked stopped.`);
+  let result;
+  try {
+    result = stopRun(dir);
+  } catch (error) {
+    throw new Error(`${runRef(dir)}: ${(error as Error).message}`);
   }
+  console.log(result === "asked" ? `Asked ${runRef(dir)} to stop.` : `${runRef(dir)}'s process was gone; marked stopped.`);
 }
 
 async function cmdGrade(config: Config, args: string[]) {
@@ -250,7 +229,7 @@ function cmdShow(config: Config, args: string[]) {
         return [grader.name, existsSync(file) ? readFileSync(file, "utf8").trimEnd() : "(not graded)"];
       }),
     );
-    return { run: runRef(dir), dir, status: readStatus(dir), settings, grades };
+    return { run: runRef(dir), dir, status: runState(dir), settings, grades };
   });
   print(runs, values.json, () => {
     const out: string[] = [];
@@ -290,7 +269,7 @@ function cmdList(config: Config, args: string[]) {
     );
   }
   if (positionals[0] === "runs") {
-    const rows = listRuns(config, positionals[1]).map((dir) => ({ run: runRef(dir), ...readStatus(dir) }));
+    const rows = listRuns(config, positionals[1]).map((dir) => ({ run: runRef(dir), ...runState(dir) }));
     return print(rows, values.json, () => (rows.length ? rows.map((row) => `${row.run}  ${row.state ?? "?"}${row.reason ? `: ${row.reason.slice(0, 80)}` : ""}`).join("\n") : "No runs."));
   }
   throw new Error("Usage: evalh list evals | evalh list runs [<eval>]");
@@ -499,7 +478,7 @@ async function main(argv: string[]) {
     case "_worker": {
       const dir = rest[0];
       await executeRun(config, dir, detachedIO(dir));
-      // A question still waiting on answer.json (the run was stopped) would keep the worker alive.
+      // A question still waiting for its answer (the run was stopped) would keep the worker alive.
       process.exit(0);
     }
     default:
