@@ -99,11 +99,8 @@ function containerName(dir: string) {
 export async function executeRun(config: Config, dir: string, io: IO, test?: { agentCommand: [string, string[]] }): Promise<void> {
   const record = readRun(dir);
   const profile = loadProfile(record.agent.name);
-  const log = (text: string) => appendFileSync(join(dir, "log.txt"), `[${new Date().toISOString()}] ${text}\n`);
-  const say = (text: string) => {
-    log(text);
-    io.say(text);
-  };
+  const log = runLog(dir);
+  const say = logged(log, io);
   setStatus(dir, { state: "building", pid: process.pid });
 
   const container = containerName(dir);
@@ -112,9 +109,15 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
   let home: AgentHome | undefined;
   let image = "";
 
+  // A stop also answers any open question with "stop": a detached run's question would otherwise
+  // wait for an answer.json that never comes.
+  let stopRequested!: () => void;
+  const stopped = new Promise<null>((done) => (stopRequested = () => done(null)));
+  const ask = (question: string) => Promise.race([io.ask(question), stopped]);
   const onSignal = () => {
     if (stopping) return;
     stopping = true;
+    stopRequested();
     say("Stopping: evalh stop or Ctrl-C");
     exec("docker", ["rm", "-f", container]).catch(() => {});
   };
@@ -192,7 +195,7 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
         say(`The agent stopped with an error: ${problem}`);
         if ((error as Error).message.includes("exited")) throw error;
         setStatus(dir, { state: "paused" });
-        const reply = await io.ask(`The agent stopped with an error: ${problem}\nEnter sends "${CONTINUE}"; or type a message to send instead, or stop.`);
+        const reply = await ask(`The agent stopped with an error: ${problem}\nEnter sends "${CONTINUE}"; or type a message to send instead, or stop.`);
         if (reply === null) throw new StopError("stopped after an agent error");
         message = reply || CONTINUE;
         history.push({ from: "user", text: message, note: "sent by the person running the test, after an agent error" });
@@ -205,7 +208,7 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
 
       if (!guide) {
         setStatus(dir, { state: "paused" });
-        const reply = await io.ask(`Your reply (done: end and grade, stop: end without grading)`);
+        const reply = await ask(`Your reply (done: end and grade, stop: end without grading)`);
         if (reply === null || reply.toLowerCase() === "stop") throw new StopError("stopped by you");
         if (reply.toLowerCase() === "done") {
           ended = "done";
@@ -226,7 +229,7 @@ export async function executeRun(config: Config, dir: string, io: IO, test?: { a
         } catch (error) {
           if (stopping) throw new StopError();
           setStatus(dir, { state: "paused" });
-          const reply = await io.ask(`The guide call failed: ${(error as Error).message}\nEnter tries again; stop ends the run.`);
+          const reply = await ask(`The guide call failed: ${(error as Error).message}\nEnter tries again; stop ends the run.`);
           if (reply === null || reply.toLowerCase() === "stop") throw new StopError("stopped after a guide error");
           setStatus(dir, { state: "running" });
         }
@@ -297,6 +300,19 @@ async function exportSaved(profile: Profile, image: string, container: string, h
   }
 }
 
+/** Append a timestamped line to the run's log.txt. */
+function runLog(dir: string) {
+  return (text: string) => appendFileSync(join(dir, "log.txt"), `[${new Date().toISOString()}] ${text}\n`);
+}
+
+/** Say something to whoever watches the run, and keep it in log.txt (a detached run's IO says nothing). */
+function logged(log: (text: string) => void, io: IO) {
+  return (text: string) => {
+    log(text);
+    io.say(text);
+  };
+}
+
 class StopError extends Error {
   constructor(message = "stopped") {
     super(message);
@@ -308,6 +324,7 @@ export async function runGraders(config: Config, dir: string, io: IO) {
   const record = readRun(dir);
   const { evaluation, problems } = loadEvaluation(config.home, record.eval);
   if (!evaluation) throw new Error(`${record.eval}: ${problems.join("; ")}`);
+  const say = logged(runLog(dir), io);
   const before = readStatus(dir);
   setStatus(dir, { state: "grading" });
   const results: Record<string, number | null> = { ...(before?.graders ?? {}) };
@@ -315,7 +332,7 @@ export async function runGraders(config: Config, dir: string, io: IO) {
     const gradeDir = join(dir, "grades", grader.name);
     rmSync(gradeDir, { recursive: true, force: true });
     mkdirSync(gradeDir, { recursive: true });
-    io.say(`── grader ${grader.name} ──`);
+    say(`── grader ${grader.name} ──`);
     // The agent's transcript, trimmed with this grader's trim file (or the evaluation's, or the
     // default logic), for the grader to read as $TRANSCRIPT.
     const env: Record<string, string> = { RUN_DIR: dir, EVAL_DIR: evaluation.dir, GRADE_DIR: gradeDir };
@@ -331,13 +348,13 @@ export async function runGraders(config: Config, dir: string, io: IO) {
         writeFileSync(join(gradeDir, "transcript.jsonl"), trimmed.output);
         writeFileSync(join(gradeDir, "trim-report.txt"), trimmed.report);
         env.TRANSCRIPT = join(gradeDir, "transcript.jsonl");
-        io.say(`${trimmed.summary} (${join("grades", grader.name, "trim-report.txt")})`);
+        say(`${trimmed.summary} (${join("grades", grader.name, "trim-report.txt")})`);
       } catch (error) {
-        io.say(`grader ${grader.name} not run: trimming the transcript failed: ${(error as Error).message}`);
+        say(`grader ${grader.name} not run: trimming the transcript failed: ${(error as Error).message}`);
         results[grader.name] = null;
         continue;
       }
-    } else io.say("This run has no transcript export (agent-session/transcript.jsonl), so $TRANSCRIPT is not set.");
+    } else say("This run has no transcript export (agent-session/transcript.jsonl), so $TRANSCRIPT is not set.");
     const output = createWriteStream(join(gradeDir, "output.txt"));
     const errors = createWriteStream(join(gradeDir, "log.txt"));
     const code = await new Promise<number | null>((done) => {
@@ -348,7 +365,7 @@ export async function runGraders(config: Config, dir: string, io: IO) {
       });
       child.stdout.on("data", (chunk) => {
         output.write(chunk);
-        io.say(String(chunk).trimEnd());
+        say(String(chunk).trimEnd());
       });
       child.stderr.pipe(errors);
       child.on("error", () => done(null));
@@ -357,7 +374,7 @@ export async function runGraders(config: Config, dir: string, io: IO) {
     output.end();
     errors.end();
     results[grader.name] = code;
-    if (code !== 0) io.say(`grader ${grader.name} failed (exit ${code}); see ${join(gradeDir, "log.txt")}`);
+    if (code !== 0) say(`grader ${grader.name} failed (exit ${code}); see ${join(gradeDir, "log.txt")}`);
   }
   setStatus(dir, { state: before?.state && before.state !== "grading" ? before.state : "done", graders: results });
 }

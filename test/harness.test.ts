@@ -380,3 +380,47 @@ test("profiles in the repo load, and docker run args keep the image's entrypoint
   assert.deepEqual(exportExecArgs(hermes, "c"), ["exec", ...you, "c", "hermes", "sessions", "export", "-"]);
   assert.deepEqual(exportRunArgs(hermes, "img", "c-export", "/h"), ["run", "--rm", "--init", "--name", "c-export", "--label", "evalh=1", ...you, "-v", "/h:/opt/data", "--entrypoint", "hermes", "img", "sessions", "export", "-"]);
 });
+
+/** A run folder for the "demo" evaluation with a human user, prepared but not started. */
+async function preparedRun(graders: { name: string; command: string }[]) {
+  const home = temp();
+  writeFileSync(join(home, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "not-a-real-key" } }), { mode: 0o600 });
+  mkdirSync(join(home, "demo"));
+  writeFileSync(join(home, "demo", "prompt.md"), "Build the thing.");
+  writeFileSync(join(home, "demo", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "prompt.md", guide: false, model: "openai/b", graders }));
+  const config = loadConfig(home, () => {});
+  return { config, dir: await prepareRun(config, { evaluation: "demo", grade: true }) };
+}
+
+test("grader output and failures go to log.txt, also when nobody watches the run", async () => {
+  const { config, dir } = await preparedRun([
+    { name: "ok", command: "echo graded-line" },
+    { name: "broken", command: "exit 3" },
+  ]);
+  // A detached run's IO: everything it says is dropped.
+  await runGraders(config, dir, { say: () => {}, ask: async () => null });
+  const log = readFileSync(join(dir, "log.txt"), "utf8");
+  assert.match(log, /graded-line/);
+  assert.match(log, /grader broken failed \(exit 3\)/);
+});
+
+test("a stop request ends a run that is paused waiting for an answer", { timeout: 15000 }, async () => {
+  const { config, dir } = await preparedRun([]);
+  // The fake agent answers FAIL with an error, so the run pauses and asks what to do.
+  writeFileSync(join(dir, "settings", "prompt.md"), "FAIL at the start");
+  const asked: string[] = [];
+  // Like a detached run nobody has answered yet: the question is never answered. evalh stop arrives instead.
+  const io = {
+    say: () => {},
+    ask: (question: string) => {
+      asked.push(question);
+      process.emit("SIGTERM");
+      return new Promise<string | null>(() => {});
+    },
+  };
+  await executeRun(config, dir, io, { agentCommand: [process.execPath, [FAKE]] });
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /usage limit reached/);
+  const status = readStatus(dir)!;
+  assert.equal(status.state, "stopped", JSON.stringify(status));
+});

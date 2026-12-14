@@ -498,7 +498,9 @@ async function main(argv: string[]) {
     case "login": return cmdLogin(config, rest);
     case "_worker": {
       const dir = rest[0];
-      return executeRun(config, dir, detachedIO(dir));
+      await executeRun(config, dir, detachedIO(dir));
+      // A question still waiting on answer.json (the run was stopped) would keep the worker alive.
+      process.exit(0);
     }
     default:
       throw new Error(`Unknown command "${command}". See evalh --help`);
