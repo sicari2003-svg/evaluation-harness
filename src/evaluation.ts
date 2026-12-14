@@ -31,11 +31,14 @@ const KNOWN = new Set(["agent", "prompt", "guide", "steps", "model", "guide_mode
 const GRADER_KEYS = new Set(["name", "command", "trim"]);
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/** Where a home keeps its evaluations: <home>/evaluations/<name>/. */
+export const evaluationsDir = (home: string) => join(home, "evaluations");
+
 /** Load an evaluation. Returns it with every problem found, so validate can list them all. */
 export function loadEvaluation(home: string, name: string): { evaluation?: Evaluation; problems: string[] } {
-  const dir = join(home, name);
+  const dir = join(evaluationsDir(home), name);
   const file = join(dir, "evaluation.json");
-  if (!NAME.test(name) || name === "runs" || name === "agents") return { problems: [`"${name}" is not an evaluation name`] };
+  if (!NAME.test(name)) return { problems: [`"${name}" is not an evaluation name`] };
   if (!existsSync(file)) return { problems: [`No ${file}`] };
   let raw: Record<string, unknown>;
   try {
@@ -103,9 +106,10 @@ export function loadEvaluation(home: string, name: string): { evaluation?: Evalu
 }
 
 export function listEvaluations(home: string): string[] {
-  if (!existsSync(home)) return [];
-  return readdirSync(home, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && existsSync(join(home, entry.name, "evaluation.json")))
+  const dir = evaluationsDir(home);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, "evaluation.json")))
     .map((entry) => entry.name)
     .sort();
 }

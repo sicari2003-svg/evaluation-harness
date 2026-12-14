@@ -1,9 +1,14 @@
 // The evalh home: ~/.evalh (or EVALH_HOME). It holds everything that is yours:
-//   config.json   your defaults (guide model)
-//   .env          API keys, standard names (OPENAI_API_KEY=...)
-//   auth.json     OAuth logins (evalh login <provider>)
-//   agents/<name>/, <eval>/, runs/
-// Every command first creates the home and any missing file from the repo's templates/ (seeding).
+//   config.json      your defaults (guide model)
+//   .env             API keys, standard names (OPENAI_API_KEY=...)
+//   auth.json        OAuth logins (evalh login <provider>)
+//   agents/<name>/   your setup of each agent (local Dockerfile, template home)
+//   evaluations/     your evaluations
+//   system-prompts/  your system prompt versions, per agent
+//   runs/, cache/    run folders, and each run's temporary agent home
+//   harness/         evalh itself (this repo), when installed the usual way
+// Every command first creates the home, its folders, and any missing file from the repo's
+// templates/ (seeding). Nothing that exists is ever overwritten.
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -34,6 +39,8 @@ const TEMPLATES: { from: string; to: string; secret?: boolean }[] = [
   { from: "gitignore", to: ".gitignore" },
 ];
 const SECRETS = [".env", "auth.json"];
+/** Folders every home has, empty to begin with. */
+const FOLDERS = ["agents", "evaluations", "system-prompts", "runs", "cache"];
 
 export function expand(path: string, base?: string): string {
   if (path === "~") return homedir();
@@ -47,6 +54,7 @@ export function seed(home: string, say: (text: string) => void = (text) => conso
     mkdirSync(home, { recursive: true, mode: 0o700 });
     say(`Created the evalh home ${home}`);
   }
+  for (const folder of FOLDERS) mkdirSync(join(home, folder), { recursive: true });
   for (const template of TEMPLATES) {
     const target = join(home, template.to);
     if (existsSync(target)) continue;

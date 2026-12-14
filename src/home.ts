@@ -4,7 +4,6 @@
 // the transcript files are kept, a refreshed OAuth login goes back to the store, the rest is deleted.
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { homedir } from "node:os";
 import { dirname, extname, join, normalize } from "node:path";
 import type { Credential } from "@earendil-works/pi-ai";
 import { parseDocument } from "yaml";
@@ -254,7 +253,7 @@ export async function prepareHome(config: Config, profile: Profile, model: strin
     throw error;
   }
 
-  const homes = join(homedir(), ".cache", "evalh", "homes");
+  const homes = join(config.home, "cache", "homes");
   mkdirSync(homes, { recursive: true, mode: 0o700 });
   const dir = join(homes, randomUUID());
   const template = join(localAgentDir(config, profile.name), "home");

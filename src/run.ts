@@ -75,7 +75,7 @@ export async function prepareRun(config: Config, options: RunOptions): Promise<s
   copyFileSync(join(evaluation.dir, evaluation.prompt), join(dir, "settings", "prompt.md"));
   if (!human && evaluation.steps) {
     copyFileSync(join(evaluation.dir, evaluation.steps), join(dir, "settings", "steps.md"));
-    copyFileSync(join(REPO, "prompts", "guide.md"), join(dir, "settings", "guide-general.md"));
+    copyFileSync(join(REPO, "guide.md"), join(dir, "settings", "guide-general.md"));
   }
   if (hasLocalDockerfile(config, profile.name)) cpSync(localAgentDir(config, profile.name), join(dir, "settings", "agent"), { recursive: true });
 

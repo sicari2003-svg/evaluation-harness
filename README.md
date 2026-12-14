@@ -9,34 +9,43 @@ Protocol), lets a guide model play the user (or you), then runs the evaluation's
 - **Your graders.** A grader is any command. The harness gives it the run folder and two model callers (`evalh llm`, `evalh decide`).
 - **Subscriptions and API keys.** Model calls go through [pi-ai](https://www.npmjs.com/package/@earendil-works/pi-ai), which supports OAuth logins and API keys.
 
-Status: early. Hermes is the only agent profile maintained. The Pi profile is archived in
-`archive/agents/pi/` (it worked with Pi 1.8.0 but isn't kept current).
+Status: early. Hermes is the only agent profile maintained.
 
 ## Install
 
 Needs Node 22.18+ and Docker with Compose v2.
 
+evalh installs into its home folder, `~/.evalh`: the program in `~/.evalh/harness`, and
+everything that is yours around it.
+
 ```bash
-git clone <this repo> evalh && cd evalh
+git clone <this repo> ~/.evalh/harness && cd ~/.evalh/harness
 npm install        # also builds into dist/
 npm link           # puts `evalh` on your PATH
 ```
 
+To update: `git pull && npm install` in `~/.evalh/harness`. Your own files are outside the clone,
+so git never touches them.
+
 ## Setup
 
 Everything that is yours lives in the evalh home, `~/.evalh` (set `EVALH_HOME` to use another
-folder, as the tests do). Every evalh command first creates the home and any missing file from
-`templates/`, and never overwrites a file that's there:
+folder, as the tests do). Everything general, that any evalh user needs, is in the harness. Every
+evalh command first creates the home, its folders, and any missing file from `templates/`, and
+never overwrites anything that's there:
 
 ```
 ~/.evalh/
-  config.json      your defaults: the guide model
-  .env             API keys (OPENAI_API_KEY=...), readable only by you
-  auth.json        OAuth logins: evalh login <provider>
-  .gitignore       keeps .env, auth.json and runs/ out of git, if you make the home a repo
-  agents/<name>/   your agent setup: local Dockerfile, template home
-  <eval>/          your evaluations
-  runs/            run folders
+  config.json       your defaults: the guide model
+  .env              API keys (OPENAI_API_KEY=...), readable only by you
+  auth.json         OAuth logins: evalh login <provider>
+  .gitignore        keeps secrets, runs/, cache/ and harness/ out of git, if you make the home a repo
+  agents/<name>/    your agent setup: local Dockerfile, template home
+  evaluations/      your evaluations
+  system-prompts/   your system prompt versions, e.g. system-prompts/<agent>/<date>.md
+  runs/             run folders
+  cache/            each run's agent home while it runs
+  harness/          evalh itself: agent profiles, the guide prompt (guide.md), the code
 ```
 
 `config.json`:
@@ -62,7 +71,7 @@ token in another). Runs with API keys can run in parallel.
 ## An evaluation
 
 ```
-<home>/value-screen/
+<home>/evaluations/value-screen/
   evaluation.json
   prompt.md        the opening request
   steps.md         the guide's step sheet
@@ -88,7 +97,7 @@ token in another). Runs with API keys can run in parallel.
 | `prompt` | File with the opening request |
 | `guide_model`, `guide_reasoning` | Optional: the guide's model for this evaluation, when it needs its own (else `config.json`'s) |
 | `guide` | `true` (default): the guide model plays the user, following `steps`. `false`: you do. |
-| `steps` | The step sheet for the guide. The general guide prompt is `prompts/guide.md`. |
+| `steps` | The step sheet for the guide. The general guide prompt is `guide.md` in the harness. |
 | `model` | The agent's model as `provider/model`, with pi-ai's provider name (`openai-codex/gpt-6.1-sol`). The agent's profile translates the provider into the agent's own name. Optional. |
 | `graders` | Commands run after the conversation ends with done |
 
@@ -208,7 +217,7 @@ send "Pick up where you left off.", another message, or stop.
 
 ## Agents
 
-`agents/<name>/` in this repo holds what the harness relies on:
+`agents/<name>/` in the harness holds what evalh relies on:
 
 - `profile.json`: the facts evalh needs (start command, home folder, transcript files, how
   logins and the model are set), taken from the agent's documentation. See

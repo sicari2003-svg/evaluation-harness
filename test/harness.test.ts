@@ -2,13 +2,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
+import { loadProfile } from "../src/agent.ts";
+import { prepareHome } from "../src/home.ts";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Agent } from "../src/acp.ts";
 import { loadConfig } from "../src/config.ts";
-import { loadEvaluation } from "../src/evaluation.ts";
+import { listEvaluations, loadEvaluation } from "../src/evaluation.ts";
 import { parseAnswer } from "../src/guide.ts";
 import { tryLock } from "../src/lock.ts";
 import { logTexts, parseTrimRules, trimTranscript } from "../src/trim.ts";
@@ -44,27 +46,57 @@ test("ACP client: handshake, model, turns, errors, event log", async () => {
 
 test("evaluation.json: problems are listed, guide defaults to true", () => {
   const home = temp();
-  mkdirSync(join(home, "bad"));
-  writeFileSync(join(home, "bad", "evaluation.json"), JSON.stringify({ prompt: "missing.md", extra: 1, graders: [{ name: "a b" }] }));
+  mkdirSync(join(home, "evaluations", "bad"), { recursive: true });
+  writeFileSync(join(home, "evaluations", "bad", "evaluation.json"), JSON.stringify({ prompt: "missing.md", extra: 1, graders: [{ name: "a b" }] }));
   const bad = loadEvaluation(home, "bad");
   assert.equal(bad.evaluation, undefined);
   assert.deepEqual(bad.problems.length, 6, bad.problems.join("\n")); // extra, agent, prompt file, steps, grader name, grader command
 
-  mkdirSync(join(home, "good"));
-  writeFileSync(join(home, "good", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "p.md", steps: "s.md" }));
-  writeFileSync(join(home, "good", "p.md"), "hi");
-  writeFileSync(join(home, "good", "s.md"), "steps");
+  mkdirSync(join(home, "evaluations", "good"), { recursive: true });
+  writeFileSync(join(home, "evaluations", "good", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "p.md", steps: "s.md" }));
+  writeFileSync(join(home, "evaluations", "good", "p.md"), "hi");
+  writeFileSync(join(home, "evaluations", "good", "s.md"), "steps");
   const good = loadEvaluation(home, "good");
   assert.equal(good.evaluation?.guide, true);
   assert.deepEqual(good.problems, []);
 
   // Trim files: checked when the evaluation loads, for the evaluation and for one grader.
-  writeFileSync(join(home, "good", "trim.json"), JSON.stringify({ drop: [{ path: ".a" }] }));
-  writeFileSync(join(home, "good", "bad-trim.json"), JSON.stringify({ drop: [{ path: "a" }] }));
-  writeFileSync(join(home, "good", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "p.md", steps: "s.md", trim: "trim.json", graders: [{ name: "x", command: "true", trim: "bad-trim.json" }, { name: "y", command: "true", trim: "none.json", extra: 1 }] }));
+  writeFileSync(join(home, "evaluations", "good", "trim.json"), JSON.stringify({ drop: [{ path: ".a" }] }));
+  writeFileSync(join(home, "evaluations", "good", "bad-trim.json"), JSON.stringify({ drop: [{ path: "a" }] }));
+  writeFileSync(join(home, "evaluations", "good", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "p.md", steps: "s.md", trim: "trim.json", graders: [{ name: "x", command: "true", trim: "bad-trim.json" }, { name: "y", command: "true", trim: "none.json", extra: 1 }] }));
   const trims = loadEvaluation(home, "good");
   assert.deepEqual(trims.problems.length, 3, trims.problems.join("\n")); // bad rule, missing file, unknown grader field
   assert.match(trims.problems.join("\n"), /graders\[0\]\.trim: .*"path" must be a key path/);
+});
+
+test("evaluations live in the home's evaluations/ folder, not loose in the home", () => {
+  const home = temp();
+  for (const [where, name] of [[join(home, "evaluations", "mine"), "mine"], [join(home, "loose"), "loose"]]) {
+    mkdirSync(where, { recursive: true });
+    writeFileSync(join(where, "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "p.md", guide: false }));
+    writeFileSync(join(where, "p.md"), `${name}'s opening`);
+  }
+  assert.deepEqual(listEvaluations(home), ["mine"]);
+  assert.deepEqual(loadEvaluation(home, "mine").problems, []);
+  assert.equal(loadEvaluation(home, "mine").evaluation?.dir, join(home, "evaluations", "mine"));
+  assert.equal(loadEvaluation(home, "loose").evaluation, undefined);
+});
+
+test("a new home gets empty folders for your agents, evaluations and system prompts; existing ones are left alone", () => {
+  const home = join(temp(), "evalh-home");
+  mkdirSync(join(home, "evaluations", "mine"), { recursive: true });
+  writeFileSync(join(home, "evaluations", "mine", "notes.md"), "keep me");
+  loadConfig(home, () => {});
+  for (const folder of ["agents", "system-prompts", "runs", "cache"]) assert.deepEqual(readdirSync(join(home, folder)), [], folder);
+  assert.equal(readFileSync(join(home, "evaluations", "mine", "notes.md"), "utf8"), "keep me");
+});
+
+test("an agent home is made in the evalh home's cache, and removed when finished", async () => {
+  const config = loadConfig(temp(), () => {});
+  const agentHome = await prepareHome(config, loadProfile("fake", TEST_PROFILES), undefined, "a test");
+  assert.equal(dirname(agentHome.dir), join(config.home, "cache", "homes"));
+  await agentHome.finish();
+  assert.ok(!existsSync(agentHome.dir));
 });
 
 test("guide answers are parsed and checked", () => {
@@ -96,10 +128,10 @@ test("a lock whose holder's pid now belongs to another user's process is taken o
 test("a whole run with a human user: agent error, continue, done, graders", async () => {
   const home = temp();
   writeFileSync(join(home, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "not-a-real-key" } }), { mode: 0o600 });
-  mkdirSync(join(home, "demo"));
-  writeFileSync(join(home, "demo", "prompt.md"), "Build the thing.");
+  mkdirSync(join(home, "evaluations", "demo"), { recursive: true });
+  writeFileSync(join(home, "evaluations", "demo", "prompt.md"), "Build the thing.");
   writeFileSync(
-    join(home, "demo", "evaluation.json"),
+    join(home, "evaluations", "demo", "evaluation.json"),
     JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, model: "fake/b", graders: [{ name: "check", command: 'test -f "$RUN_DIR/run.json" && echo graded && echo note > "$GRADE_DIR/extra.txt"' }] }),
   );
   const config = loadConfig(home, () => {});
@@ -127,18 +159,16 @@ test("a whole run with a human user: agent error, continue, done, graders", asyn
   assert.ok(existsSync(join(dir, "grades", "check", "extra.txt")));
   assert.ok(existsSync(join(dir, "settings", "prompt.md")));
   assert.ok(said.some((line) => line.includes("bash: ls")));
-  // The home copy is removed afterwards.
-  const homes = join(homedir(), ".cache", "evalh", "homes");
-  assert.ok(!existsSync(homes) || readdirSync(homes).length === 0 || !said.some((line) => line.includes("couldn't delete")));
+  assert.deepEqual(readdirSync(join(home, "cache", "homes")), [], "the agent home is removed afterwards");
   assert.equal(runRef(dir).split("/")[0], "demo");
 
   // Grading again with a transcript export: each grader gets it trimmed as $TRANSCRIPT, with its own
   // trim file, the evaluation's, or the default logic.
   writeFileSync(join(dir, "agent-session", "transcript.jsonl"), JSON.stringify({ messages: [{ role: "user", content: "Build the thing." }, { role: "tool", content: "x ".repeat(2000) }] }) + "\n");
-  writeFileSync(join(home, "demo", "trim.json"), JSON.stringify({ drop: [{ path: ".messages[].content", labels: ["role=tool"] }] }));
-  writeFileSync(join(home, "demo", "trim-b.json"), JSON.stringify({ budget: 1000000 }));
+  writeFileSync(join(home, "evaluations", "demo", "trim.json"), JSON.stringify({ drop: [{ path: ".messages[].content", labels: ["role=tool"] }] }));
+  writeFileSync(join(home, "evaluations", "demo", "trim-b.json"), JSON.stringify({ budget: 1000000 }));
   writeFileSync(
-    join(home, "demo", "evaluation.json"),
+    join(home, "evaluations", "demo", "evaluation.json"),
     JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, trim: "trim.json", graders: [
       { name: "a", command: 'cat "$TRANSCRIPT"' },
       { name: "b", trim: "trim-b.json", command: 'cat "$TRANSCRIPT"' },
@@ -207,10 +237,10 @@ test("trim: discovers the structure, keeps the conversation whole, follows a tri
 test("a run doesn't start without a login for its guide", async () => {
   const home = temp();
   writeFileSync(join(home, "auth.json"), JSON.stringify({ "openai-codex": { type: "api_key", key: "agent-only" } }), { mode: 0o600 });
-  mkdirSync(join(home, "demo"));
-  writeFileSync(join(home, "demo", "prompt.md"), "Build the thing.");
-  writeFileSync(join(home, "demo", "steps.md"), "# Steps");
-  writeFileSync(join(home, "demo", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "prompt.md", steps: "steps.md", model: "openai-codex/b", guide_model: "openai/gpt-6.2-sol" }));
+  mkdirSync(join(home, "evaluations", "demo"), { recursive: true });
+  writeFileSync(join(home, "evaluations", "demo", "prompt.md"), "Build the thing.");
+  writeFileSync(join(home, "evaluations", "demo", "steps.md"), "# Steps");
+  writeFileSync(join(home, "evaluations", "demo", "evaluation.json"), JSON.stringify({ agent: "hermes", prompt: "prompt.md", steps: "steps.md", model: "openai-codex/b", guide_model: "openai/gpt-6.2-sol" }));
   const config = loadConfig(home, () => {});
   await assert.rejects(prepareRun(config, { evaluation: "demo", grade: false }), /Guide login: no login or key for openai: .*OPENAI_API_KEY/);
   assert.ok(!existsSync(join(home, "runs", "demo")), "no run folder is made");
@@ -397,9 +427,9 @@ test("profiles in the repo load, and docker run args keep the image's entrypoint
 async function preparedRun(graders: { name: string; command: string }[]) {
   const home = temp();
   writeFileSync(join(home, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "not-a-real-key" } }), { mode: 0o600 });
-  mkdirSync(join(home, "demo"));
-  writeFileSync(join(home, "demo", "prompt.md"), "Build the thing.");
-  writeFileSync(join(home, "demo", "evaluation.json"), JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, model: "fake/b", graders }));
+  mkdirSync(join(home, "evaluations", "demo"), { recursive: true });
+  writeFileSync(join(home, "evaluations", "demo", "prompt.md"), "Build the thing.");
+  writeFileSync(join(home, "evaluations", "demo", "evaluation.json"), JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, model: "fake/b", graders }));
   const config = loadConfig(home, () => {});
   return { config, dir: await prepareRun(config, { evaluation: "demo", grade: true, profiles: TEST_PROFILES }) };
 }

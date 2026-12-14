@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { dockerHost, exec, loadProfile, REPO } from "./agent.ts";
 import { keyVariable, loadConfig, type Config } from "./config.ts";
 import { modelValues, planLogins, viaOAuth } from "./home.ts";
-import { listEvaluations, loadEvaluation } from "./evaluation.ts";
+import { evaluationsDir, listEvaluations, loadEvaluation } from "./evaluation.ts";
 import { checkModel, decide, llm, login, makeModels, readLogins } from "./models.ts";
 import { executeRun, prepareRun, runGraders, type IO } from "./run.ts";
 import { answerRun, detachedAsker, FINAL, recordProcess, runState, stopRun } from "./control.ts";
@@ -265,7 +265,7 @@ function cmdList(config: Config, args: string[]) {
       return { name, agent: evaluation?.agent, guide: evaluation?.guide, graders: evaluation?.graders.map((g) => g.name), problems };
     });
     return print(rows, values.json, () =>
-      rows.length ? rows.map((row) => `${row.name}  agent ${row.agent ?? "?"}, ${row.guide ? "guide" : "human"}, graders: ${row.graders?.join(", ") || "none"}${row.problems.length ? `  (problems: run evalh validate ${row.name})` : ""}`).join("\n") : `No evaluations in ${config.home}`,
+      rows.length ? rows.map((row) => `${row.name}  agent ${row.agent ?? "?"}, ${row.guide ? "guide" : "human"}, graders: ${row.graders?.join(", ") || "none"}${row.problems.length ? `  (problems: run evalh validate ${row.name})` : ""}`).join("\n") : `No evaluations in ${evaluationsDir(config.home)}`,
     );
   }
   if (positionals[0] === "runs") {
@@ -386,7 +386,7 @@ function report(checks: { check: string; ok: boolean; detail?: string }[], json:
 function cmdNew(config: Config, args: string[]) {
   const { positionals } = parse(args, {});
   if (positionals.length !== 1) throw new Error("Usage: evalh new <eval>");
-  const dir = join(config.home, positionals[0]);
+  const dir = join(evaluationsDir(config.home), positionals[0]);
   if (existsSync(dir)) throw new Error(`${dir} already exists`);
   mkdirSync(join(dir, "graders"), { recursive: true });
   writeJson(join(dir, "evaluation.json"), { agent: "hermes", prompt: "prompt.md", guide: true, steps: "steps.md", graders: [] });

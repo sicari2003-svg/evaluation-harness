@@ -1,5 +1,8 @@
-# Secrets and run output: never commit these if you put this folder in git.
+# If you make this folder a git repo of your own: never commit secrets, run output, or evalh itself.
 .env
 auth.json
 *.lock
 runs/
+cache/
+# evalh, a git repo of its own
+harness/
