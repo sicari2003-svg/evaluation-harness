@@ -116,10 +116,16 @@ export function hasLocalDockerfile(config: Config, agent: string) {
   return existsSync(join(localAgentDir(config, agent), "Dockerfile"));
 }
 
-/** Run a command, returning its stdout. stderr goes to onOutput (and into the error on failure). */
-export function exec(command: string, args: string[], onOutput?: (text: string) => void): Promise<string> {
+/** Run a command, returning its stdout. stderr goes to onOutput (and into the error on failure).
+ *  An aborted signal ends the command; the promise settles once it is gone. */
+export function exec(command: string, args: string[], onOutput?: (text: string) => void, options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {}): Promise<string> {
+  const { env, signal } = options;
   return new Promise((done, fail) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    if (signal?.aborted) return fail(new Error(`${command} not run: stopped`));
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env });
+    const abort = () => void child.kill();
+    signal?.addEventListener("abort", abort, { once: true });
+    child.on("close", () => signal?.removeEventListener("abort", abort));
     let out = "";
     let err = "";
     child.stdout.on("data", (chunk) => (out += chunk));
@@ -151,6 +157,8 @@ export type Mounts = {
   home: string;
   /** Names of environment variables to pass through (their values come from docker's own environment). */
   env?: string[];
+  /** The run's private network, when it has services. */
+  network?: string;
 };
 
 /** docker run arguments that start the agent with ACP on stdin/stdout. */
@@ -159,6 +167,8 @@ export function dockerRunArgs(profile: Profile, image: string, container: string
   args.push("-v", `${mounts.workspace}:${profile.container.workspace}`);
   args.push("-v", `${mounts.home}:${profile.container.home}`);
   for (const name of mounts.env ?? []) args.push("-e", name);
+  // Labelled with the services, so that whatever removes them removes the agent from their network too.
+  if (mounts.network) args.push("--network", mounts.network, "--label", `evalh.services=${mounts.network}`);
   args.push("-w", profile.container.workspace);
   // The image's own entrypoint always runs; acp.start are its arguments. An image whose
   // entrypoint doesn't run them fixes that in its Dockerfile (ENTRYPOINT).
@@ -192,7 +202,7 @@ export function dockerHost(config: Config): AgentHost {
     build: (profile, onOutput) => buildImage(config, profile, onOutput),
     // API keys reach the container by name (-e NAME), their values from the docker client's environment.
     start: (profile, image, name, place) =>
-      spawn("docker", dockerRunArgs(profile, image, name, { workspace: place.workspace, home: place.home, env: Object.keys(place.env) }), { stdio: "pipe", env: { ...process.env, ...place.env } }),
+      spawn("docker", dockerRunArgs(profile, image, name, { workspace: place.workspace, home: place.home, env: Object.keys(place.env), network: place.network }), { stdio: "pipe", env: { ...process.env, ...place.env } }),
     exportLive: (profile, name) => exec("docker", exportExecArgs(profile, name)),
     exportSaved: (profile, image, name, home) => exec("docker", exportRunArgs(profile, image, name, home)),
     remove: async (name) => {

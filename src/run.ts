@@ -5,12 +5,13 @@ import { appendFileSync, copyFileSync, cpSync, createWriteStream, existsSync, mk
 import { basename, join } from "node:path";
 import { dockerHost, hasLocalDockerfile, loadProfile, REPO } from "./agent.ts";
 import { keyVariable, localAgentDir, type Config } from "./config.ts";
-import { loadEvaluation } from "./evaluation.ts";
+import { loadEvaluation, type Evaluation } from "./evaluation.ts";
 import { askGuide, guideInstructions, type Exchange } from "./guide.ts";
 import { planLogins } from "./home.ts";
 import { AgentRuntime, type AgentHost } from "./runtime.ts";
+import { copyServices, dockerServices, gradingServices, loadServices, runServices, servicesDir, type ServiceHost, type ServiceSet } from "./services.ts";
 import { checkModel, makeModels } from "./models.ts";
-import { beginGrading, endGrading, queueRun, RunControl, runState, type Asker } from "./control.ts";
+import { beginGrading, endGrading, queueRun, RunControl, runState, whenShutDown, type Asker } from "./control.ts";
 import { newRunDir, readRun, runRef, writeJson, type RunRecord } from "./runs.ts";
 import { loadTrimRules, logTexts, trimTranscript } from "./trim.ts";
 
@@ -30,8 +31,8 @@ export type RunOptions = {
   profiles?: string;
 };
 
-/** How executeRun starts the agent: Docker and the repo's profiles unless given. */
-export type RunWith = { host?: AgentHost; profiles?: string };
+/** How executeRun starts the agent and services: Docker and the repo's profiles unless given. */
+export type RunWith = { host?: AgentHost; services?: ServiceHost; profiles?: string };
 
 /** How a run talks to whoever is watching: the terminal, or (detached) log.txt and evalh answer. */
 export type IO = {
@@ -68,6 +69,8 @@ export async function prepareRun(config: Config, options: RunOptions): Promise<s
   const model = options.model ?? evaluation.model;
   const logins = planLogins(config, profile, model);
   if (logins.problems.length) throw new Error(`Agent login: ${logins.problems.join("; ")}`);
+  for (const service of loadServices(servicesDir(config.home), evaluation.services).services)
+    for (const name of Object.keys(service.env)) if (name in logins.env) throw new Error(`Service ${service.name} sets ${name}, which the agent's login uses`);
 
   const dir = newRunDir(config, evaluation.name, options.label, options.index);
   for (const sub of ["workspace", "agent-session", "grades", "settings"]) mkdirSync(join(dir, sub));
@@ -79,6 +82,8 @@ export async function prepareRun(config: Config, options: RunOptions): Promise<s
   }
   if (hasLocalDockerfile(config, profile.name)) cpSync(localAgentDir(config, profile.name), join(dir, "settings", "agent"), { recursive: true });
 
+  copyServices(config, evaluation.services, dir);
+
   const record: RunRecord = {
     eval: evaluation.name,
     run: basename(dir),
@@ -89,6 +94,7 @@ export async function prepareRun(config: Config, options: RunOptions): Promise<s
     agent: { name: profile.name, pin: profile.image, start: profile.acp.start, local_dockerfile: hasLocalDockerfile(config, profile.name) },
     model,
     user,
+    services: evaluation.services,
     graders: evaluation.graders,
     grade: options.grade,
   };
@@ -111,6 +117,9 @@ export async function executeRun(config: Config, dir: string, io: IO, using: Run
   control.claim();
   control.set({ state: "building" });
 
+  const services = record.services?.length
+    ? runServices(config, dir, containerName(dir), record.services, { signal: control.stopRequested, log, notify: say, host: using.services ?? dockerServices(config) })
+    : undefined;
   const runtime = new AgentRuntime({
     config,
     profile,
@@ -126,6 +135,7 @@ export async function executeRun(config: Config, dir: string, io: IO, using: Run
       control.set({ state: "waiting", reason: `the OAuth login is in use by ${held.note}` });
       say(`Waiting for ${held.note} to finish (it uses the same OAuth login)`);
     },
+    services,
     host: using.host ?? dockerHost(config),
   });
   // A stop (evalh stop, Ctrl-C) stops the agent, which ends a turn in progress; a question waiting
@@ -246,10 +256,21 @@ export async function executeRun(config: Config, dir: string, io: IO, using: Run
     control.release();
   }
 
-  say(`Run ended (${ended}): ${reason}`);
-  control.set({ state: ended, ended, reason });
-  if (ended === "done" && record.grade && record.graders.length) await runGraders(config, dir, io);
-  else if (ended !== "done" && record.graders.length) say(`Not graded, since the run didn't finish. To grade it anyway: evalh grade ${runRef(dir)}`);
+  try {
+    say(`Run ended (${ended}): ${reason}`);
+    const grading = ended === "done" && record.grade && record.graders.length > 0;
+    // Without grading, a run with services shows how it ended once they have stopped (below).
+    if (grading || !services) control.set({ state: ended, ended, reason });
+    if (grading) await runGraders(config, dir, io, { live: services });
+    else if (ended !== "done" && record.graders.length)
+      say(services && !services.started ? "Not graded: the run ended before its services started, so there is nothing to grade." : `Not graded, since the run didn't finish. To grade it anyway: evalh grade ${runRef(dir)}`);
+  } finally {
+    if (services) {
+      control.set({ state: "shutting down", ended, reason });
+      await services.end();
+      control.set({ state: ended });
+    }
+  }
   say(`Saved in ${dir}`);
 }
 
@@ -272,14 +293,40 @@ class StopError extends Error {
   }
 }
 
-/** Run the eval's graders (as its evaluation.json lists them now) against a run folder. */
-export async function runGraders(config: Config, dir: string, io: IO) {
+/** Run the eval's graders (as its evaluation.json lists them now) against a run folder. live: the run's
+ *  services, still up. Without them, a run that had services gets them back for the grading, from its
+ *  saved files. */
+export async function runGraders(config: Config, dir: string, io: IO, using: { live?: ServiceSet; services?: ServiceHost } = {}) {
   const record = readRun(dir);
-  const { evaluation, problems } = loadEvaluation(config.home, record.eval);
+  const { evaluation, problems } = loadEvaluation(config.home, record.eval, { forGrading: true });
   if (!evaluation) throw new Error(`${record.eval}: ${problems.join("; ")}`);
-  const say = logged(runLog(dir), io);
+  const log = runLog(dir);
+  const say = logged(log, io);
+  await whenShutDown(dir, { onWait: () => say("Waiting for the run's services to finish shutting down") });
   beginGrading(dir);
   const results: Record<string, number | null> = { ...(runState(dir)?.graders ?? {}) };
+  if (using.live || !record.services?.length) await gradeAll(evaluation, dir, say, results, using.live);
+  else {
+    let services: ServiceSet | undefined;
+    try {
+      services = gradingServices(config, dir, containerName(dir), record.services, { log, notify: say, host: using.services ?? dockerServices(config) });
+      await services.start();
+    } catch (error) {
+      await services?.end();
+      endGrading(dir, results);
+      throw error;
+    }
+    try {
+      await gradeAll(evaluation, dir, say, results, services);
+    } finally {
+      await services.end();
+    }
+  }
+  endGrading(dir, results, { servicesUp: using.live !== undefined });
+}
+
+/** Run each grader, adding its exit code to results. */
+async function gradeAll(evaluation: Evaluation, dir: string, say: (text: string) => void, results: Record<string, number | null>, services?: ServiceSet) {
   for (const grader of evaluation.graders) {
     const gradeDir = join(dir, "grades", grader.name);
     rmSync(gradeDir, { recursive: true, force: true });
@@ -288,6 +335,13 @@ export async function runGraders(config: Config, dir: string, io: IO) {
     // The agent's transcript, trimmed with this grader's trim file (or the evaluation's, or the
     // default logic), for the grader to read as $TRANSCRIPT.
     const env: Record<string, string> = { RUN_DIR: dir, EVAL_DIR: evaluation.dir, GRADE_DIR: gradeDir };
+    if (services) {
+      Object.assign(env, services.graderEnv);
+      // For a grader that starts a container of its own, which has to be on the services' network.
+      env.SERVICES_NETWORK = services.network;
+      env.SERVICES_ENV = join(gradeDir, "services.env");
+      writeFileSync(env.SERVICES_ENV, Object.entries(services.agentEnv).map(([name, value]) => `${name}=${value}\n`).join(""));
+    }
     const transcript = join(dir, "agent-session", "transcript.jsonl");
     const rulesFile = grader.trim ?? evaluation.trim;
     if (existsSync(transcript)) {
@@ -323,10 +377,9 @@ export async function runGraders(config: Config, dir: string, io: IO) {
       child.on("error", () => done(null));
       child.on("close", done);
     });
-    output.end();
-    errors.end();
+    // On disk before the grade counts: whoever reads it next may do so at once.
+    await Promise.all([output, errors].map((file) => new Promise<void>((done) => file.end(done))));
     results[grader.name] = code;
     if (code !== 0) say(`grader ${grader.name} failed (exit ${code}); see ${join(gradeDir, "log.txt")}`);
   }
-  endGrading(dir, results);
 }

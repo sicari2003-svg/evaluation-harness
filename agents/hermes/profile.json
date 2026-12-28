@@ -73,6 +73,7 @@
     "Anthropic OAuth: Hermes's own logins live in .anthropic_oauth.json (agent/anthropic_credentials.py) and are seeded into its credential pool. Anthropic restricts Claude subscription use outside Claude Code.",
     "xAI: Hermes calls the OAuth login a separate provider, `xai-oauth`; the API key belongs to `xai`.",
     "kimi-coding: Hermes's kimi-coding defaults to api.moonshot.ai and accepts KIMI_CODING_API_KEY; whether it routes a Kimi coding-plan key to api.kimi.com is unchecked.",
+    "Services' variables: the terminal tool passes DATABASE_URL and the like; execute_code drops every variable not on its safe list (tools/code_execution_env.py) unless `terminal.env_passthrough` in config.yaml names it. Checked for v1.0.0.",
     "API keys must not be set in the template home's .env: Hermes loads <home>/.env over the process environment.",
     "Docs: website/docs in the Hermes repo (user-guide/features/acp.md, docker.md, configuration.md, configuring-models.md, sessions.md, which-file-does-what.md, reference/environment-variables.md).",
     "The image's entrypoint is s6 /init, which the docs say not to bypass; evalh keeps every image's entrypoint and passes `acp` to it.",

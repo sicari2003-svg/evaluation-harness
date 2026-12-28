@@ -14,6 +14,7 @@ import { executeRun, prepareRun, runGraders, type IO } from "./run.ts";
 import { answerRun, detachedAsker, FINAL, recordProcess, runState, stopRun } from "./control.ts";
 import { findRun, listRuns, readRun, runRef, writeJson } from "./runs.ts";
 import { AgentRuntime } from "./runtime.ts";
+import { copyServices, dockerServices, runServices } from "./services.ts";
 import { loadTrimRules, logTexts, trimTranscript } from "./trim.ts";
 
 const HELP = `evalh: run evaluations of AI agents
@@ -61,7 +62,7 @@ Global
   -h, --help
 
 The evalh home is ~/.evalh (EVALH_HOME overrides it): config.json (guide model), .env (API keys),
-auth.json (OAuth logins), your agents' setup, evaluations and runs. Missing files are created from
+auth.json (OAuth logins), your agents' setup, services, evaluations and runs. Missing files are created from
 templates on every command. Runs are saved in <home>/runs/<eval>/<date>_<time>[_label]/. Refer to
 one as <eval>/<run> or <eval>/latest.`;
 
@@ -161,13 +162,18 @@ async function cmdRun(config: Config, args: string[]) {
   for (const dir of dirs) await executeRun(config, dir, terminalIO());
 }
 
+/** What a person should know when the process behind a run is gone. */
+function goneNote(dir: string): { note?: string } {
+  const status = runState(dir);
+  if (status?.interrupted) return { note: "its process is gone; the run was interrupted" };
+  if (status?.gradingInterrupted) return { note: `its process is gone; the grading was interrupted. To grade it again: evalh grade ${runRef(dir)}` };
+  return {};
+}
+
 async function cmdStatus(config: Config, args: string[]) {
   const { values, positionals } = parse(args, {});
   const dirs = positionals.length ? positionals.map((ref) => findRun(config, ref)) : listRuns(config).filter((dir) => !FINAL.includes(runState(dir)?.state ?? "done"));
-  const rows = dirs.map((dir) => {
-    const status = runState(dir);
-    return { run: runRef(dir), ...status, ...(status?.interrupted ? { note: "its process is gone; the run was interrupted" } : {}) };
-  });
+  const rows = dirs.map((dir) => ({ run: runRef(dir), ...runState(dir), ...goneNote(dir) }));
   print(rows, values.json, () =>
     rows.length
       ? rows
@@ -221,6 +227,7 @@ function cmdShow(config: Config, args: string[]) {
       "local setup": record.agent.local_dockerfile ? "yes" : "no",
       model: record.model ?? "(agent default)",
       user: record.user.kind === "guide" ? `guide ${record.user.model}${record.user.reasoning ? ` (${record.user.reasoning})` : ""}` : "human",
+      services: record.services?.join(", ") || "none",
       label: record.label ?? "",
     };
     const grades = Object.fromEntries(
@@ -229,13 +236,13 @@ function cmdShow(config: Config, args: string[]) {
         return [grader.name, existsSync(file) ? readFileSync(file, "utf8").trimEnd() : "(not graded)"];
       }),
     );
-    return { run: runRef(dir), dir, status: runState(dir), settings, grades };
+    return { run: runRef(dir), dir, status: runState(dir), ...goneNote(dir), settings, grades };
   });
   print(runs, values.json, () => {
     const out: string[] = [];
     const keys = Object.keys(runs[0].settings);
     const differ = runs.length > 1 ? keys.filter((key) => new Set(runs.map((run) => run.settings[key])).size > 1) : keys;
-    for (const run of runs) out.push(`${run.run}  ${run.status?.state ?? "?"}${run.status?.reason ? `: ${run.status.reason}` : ""}`);
+    for (const run of runs) out.push(`${run.run}  ${run.status?.state ?? "?"}${run.status?.reason ? `: ${run.status.reason}` : ""}${run.note ? ` (${run.note})` : ""}`);
     out.push("");
     if (runs.length > 1) out.push(differ.length ? "Settings that differ:" : "Settings: all the same");
     for (const key of differ) {
@@ -269,8 +276,8 @@ function cmdList(config: Config, args: string[]) {
     );
   }
   if (positionals[0] === "runs") {
-    const rows = listRuns(config, positionals[1]).map((dir) => ({ run: runRef(dir), ...runState(dir) }));
-    return print(rows, values.json, () => (rows.length ? rows.map((row) => `${row.run}  ${row.state ?? "?"}${row.reason ? `: ${row.reason.slice(0, 80)}` : ""}`).join("\n") : "No runs."));
+    const rows = listRuns(config, positionals[1]).map((dir) => ({ run: runRef(dir), ...runState(dir), ...goneNote(dir) }));
+    return print(rows, values.json, () => (rows.length ? rows.map((row) => `${row.run}  ${row.state ?? "?"}${row.reason ? `: ${row.reason.slice(0, 80)}` : ""}${row.note ? ` (${row.note})` : ""}`).join("\n") : "No runs."));
   }
   throw new Error("Usage: evalh list evals | evalh list runs [<eval>]");
 }
@@ -330,7 +337,7 @@ async function cmdValidate(config: Config, args: string[]) {
     return report(checks, values.json);
   }
   if (!values["no-handshake"]) {
-    if (!plan.problems.length) await handshake(config, profile, evaluation.model, add);
+    if (!plan.problems.length) await handshake(config, profile, evaluation.model, evaluation.services, add);
     else {
       // The agent can't start without its login; the image can still be checked.
       try {
@@ -343,12 +350,14 @@ async function cmdValidate(config: Config, args: string[]) {
   report(checks, values.json);
 }
 
-/** Start the agent as a run would (image, home, ACP handshake, session, model), then end it as a run
+/** Start the agent as a run would (services, image, home, ACP handshake, session, model), then end it as a run
  *  would (transcript export, cleanup). No model calls: choosing the model is a configuration call. */
-async function handshake(config: Config, profile: ReturnType<typeof loadProfile>, model: string | undefined, add: (check: string, problem?: string, detail?: string) => void) {
+async function handshake(config: Config, profile: ReturnType<typeof loadProfile>, model: string | undefined, serviceNames: string[], add: (check: string, problem?: string, detail?: string) => void) {
   const scratch = mkdtempSync(join(tmpdir(), "evalh-validate-"));
   for (const sub of ["workspace", "agent-session"]) mkdirSync(join(scratch, sub));
   const notes: string[] = [];
+  copyServices(config, serviceNames, scratch);
+  const services = serviceNames.length ? runServices(config, scratch, "evalh-validate", serviceNames, { log: () => {}, notify: (text) => notes.push(text), host: dockerServices(config) }) : undefined;
   const runtime = new AgentRuntime({
     config,
     profile,
@@ -360,11 +369,13 @@ async function handshake(config: Config, profile: ReturnType<typeof loadProfile>
     log: () => {},
     notify: (text) => notes.push(text),
     onWait: (held) => console.error(`Waiting for ${held.note} to finish (it uses the same OAuth login)`),
+    services,
     host: dockerHost(config),
   });
   try {
     const started = await runtime.start();
     const info = started.capabilities.agentInfo;
+    if (services) add("services", notes.filter((note) => note.startsWith("Note: service")).join("; ") || undefined, Object.keys(services.agentEnv).join(", "));
     add("agent starts", undefined, `${started.image}; ${info?.name ?? "agent"} ${info?.version ?? ""}, protocol ${started.capabilities.protocolVersion}`);
     if (model) add(`agent model ${model}`, undefined, notes.find((note) => note.includes("config file")) ?? "set over ACP");
   } catch (error) {
@@ -374,7 +385,14 @@ async function handshake(config: Config, profile: ReturnType<typeof loadProfile>
     const transcript = report.transcript;
     if (transcript) add("transcript export", "problem" in transcript ? transcript.problem : undefined, "problem" in transcript ? undefined : `${transcript.lines} lines, from ${transcript.from}`);
     for (const note of report.notes) add("agent home", undefined, note);
-    rmSync(scratch, { recursive: true, force: true });
+    const told = notes.length;
+    await services?.end();
+    if (notes.length > told) add("services at shutdown", notes.slice(told).join("; "));
+    try {
+      rmSync(scratch, { recursive: true, force: true });
+    } catch (error) {
+      add("cleanup", `${(error as Error).message}; delete ${scratch} yourself`);
+    }
   }
 }
 

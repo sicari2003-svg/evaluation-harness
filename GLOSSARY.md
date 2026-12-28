@@ -47,6 +47,12 @@ _Avoid_: Agent home, working directory
 The **Agent**'s own record of the conversation, exported in its native format for the graders.
 _Avoid_: Log (evalh's log.txt), events (the ACP messages)
 
+### Services
+
+**Service**:
+Something the **Agent** needs running beside it during a **Run**, such as a Postgres database. Each run has its own fresh copy, which stays up through grading.
+_Avoid_: Dependency, sidecar, resource
+
 ### Run states
 
 **Paused**:
@@ -68,6 +74,14 @@ The **Run** ended because of a **Stop**, before the conversation reached its end
 The **Run** ended because something failed.
 _Avoid_: Crashed, failed
 
+**Shutting down**:
+The conversation, and any grading, is over and the **Run**'s **Services** are being stopped; then the run is **Done**, **Stopped** or in **Error**.
+_Avoid_: Stopping, closing
+
 **Interrupted**:
 The **Run**'s process is gone without the run having recorded how it ended.
 _Avoid_: Crashed, dead
+
+**Grading interrupted**:
+The process grading a **Run** is gone before the grading ended. The run itself had ended, and can be graded again.
+_Avoid_: Interrupted (that is the run)

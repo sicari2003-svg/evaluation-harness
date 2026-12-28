@@ -14,6 +14,8 @@ export type RunRecord = {
   agent: { name: string; pin?: string; versions?: Record<string, string>; start: string[]; image?: string; image_id?: string; local_dockerfile: boolean };
   model?: string;
   user: { kind: "guide"; model: string; reasoning?: string } | { kind: "human" };
+  /** Services the run had, from its settings/services/. Absent in older runs. */
+  services?: string[];
   graders: { name: string; command: string }[];
   grade: boolean;
   capabilities?: unknown;

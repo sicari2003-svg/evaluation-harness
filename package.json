@@ -13,7 +13,8 @@
   "scripts": {
     "build": "tsc",
     "prepare": "tsc",
-    "test": "tsc && node --test dist/test/*.test.js"
+    "test": "tsc && node --test dist/test/*.test.js",
+    "test:docker": "tsc && EVALH_DOCKER_TESTS=1 node --test dist/test/docker.test.js"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.1",

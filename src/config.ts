@@ -3,9 +3,10 @@
 //   .env             API keys, standard names (OPENAI_API_KEY=...)
 //   auth.json        OAuth logins (evalh login <provider>)
 //   agents/<name>/   your setup of each agent (local Dockerfile, template home)
+//   services/<name>/ services your evaluations need (compose files)
 //   evaluations/     your evaluations
 //   system-prompts/  your system prompt versions, per agent
-//   runs/, cache/    run folders, and each run's temporary agent home
+//   runs/, cache/    run folders; temporary agent homes and copies of service data
 //   harness/         evalh itself (this repo), when installed the usual way
 // Every command first creates the home, its folders, and any missing file from the repo's
 // templates/ (seeding). Nothing that exists is ever overwritten.
@@ -40,7 +41,7 @@ const TEMPLATES: { from: string; to: string; secret?: boolean }[] = [
 ];
 const SECRETS = [".env", "auth.json"];
 /** Folders every home has, empty to begin with. */
-const FOLDERS = ["agents", "evaluations", "system-prompts", "runs", "cache"];
+const FOLDERS = ["agents", "services", "evaluations", "system-prompts", "runs", "cache"];
 
 export function expand(path: string, base?: string): string {
   if (path === "~") return homedir();

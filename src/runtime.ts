@@ -17,8 +17,8 @@ export type AgentHost = {
   /** Build the agent's image (base, and the local Dockerfile on top). */
   build(profile: Profile, onOutput: (text: string) => void): Promise<{ image: string; id: string }>;
   /** Start the agent's process, with ACP on its stdin/stdout, the agent home and workspace in place
-   *  and the environment variables set. */
-  start(profile: Profile, image: string, name: string, place: { workspace: string; home: string; env: Record<string, string> }): ChildProcess;
+   *  and the environment variables set, on the given network if there is one. */
+  start(profile: Profile, image: string, name: string, place: { workspace: string; home: string; env: Record<string, string>; network?: string }): ChildProcess;
   /** Run the profile's export command in the running agent; resolves with its output. */
   exportLive(profile: Profile, name: string): Promise<string>;
   /** Run the profile's export command on the saved agent home, once the agent is gone. */
@@ -48,6 +48,8 @@ export type AgentRuntimeOptions = {
   notify: (text: string) => void;
   /** Called once if another run holds an OAuth login this agent needs. */
   onWait?: (held: LockInfo) => void;
+  /** Services the agent needs, started right before it. Whoever made them ends them, after end(). */
+  services?: { start(): Promise<void>; network: string; agentEnv: Record<string, string> };
   host: AgentHost;
 };
 
@@ -95,7 +97,11 @@ export class AgentRuntime {
     const home = this.home;
     // Waiting for an OAuth login can take long: a stop may have come meanwhile.
     notStopped();
-    const child = host.start(profile, this.image, this.options.name, { workspace: this.options.workspace, home: home.dir, env: home.env });
+    // Only now, so that no services sit idle while the image builds or another run has the login.
+    const services = this.options.services;
+    await services?.start();
+    notStopped();
+    const child = host.start(profile, this.image, this.options.name, { workspace: this.options.workspace, home: home.dir, env: { ...services?.agentEnv, ...home.env }, network: services?.network });
     this.agent = new Agent(child, { events: this.options.events, stderr: (text) => log(`agent: ${text.trimEnd()}`) });
     const init = await this.agent.initialize();
     const session = await this.agent.newSession(profile.container.workspace);

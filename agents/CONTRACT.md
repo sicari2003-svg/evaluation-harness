@@ -17,10 +17,12 @@ For each run (and for the handshake in `evalh validate`):
 3. Put the logins in: API keys as environment variables; an OAuth login written into the home copy
    in the agent's format (see "Providers and logins").
 4. Write the evaluation's model into the home copy's config file, if the profile says how (see "Model").
-5. Start the container with the home copy and the workspace mounted, and run the start command.
+5. Start the evaluation's services, if it has any. The agent's container joins their network and gets
+   their connection details as environment variables.
+6. Start the container with the home copy and the workspace mounted, and run the start command.
    Talk to the agent over ACP. If the agent offers a model choice over ACP, evalh sets the model
    there too, which also checks that the agent has it.
-6. After the run: copy the transcript files into the run's `agent-session/` (at the same paths as in
+7. After the run: copy the transcript files into the run's `agent-session/` (at the same paths as in
    the home), save a refreshed OAuth login back to the store, delete the home copy.
 
 ## The facts

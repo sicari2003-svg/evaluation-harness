@@ -10,7 +10,7 @@ import { readJson, writeJson } from "./runs.ts";
  *  aborts the signal: the asker should then give up (its answer is no longer read). */
 export type Asker = (question: string, stop: AbortSignal) => Promise<string | null>;
 
-export type State = "queued" | "building" | "waiting" | "running" | "paused" | "grading" | "done" | "stopped" | "error";
+export type State = "queued" | "building" | "waiting" | "running" | "paused" | "grading" | "shutting down" | "done" | "stopped" | "error";
 export const FINAL: State[] = ["done", "stopped", "error"];
 
 export type Status = {
@@ -28,22 +28,24 @@ export type Status = {
 };
 
 const ACTIVE: State[] = ["queued", "building", "waiting", "running", "paused"];
-/** Which state may follow which. Any active state may also end stopped or error. */
+/** Which state may follow which. Any active state may also end stopped or error, or start shutting down. */
 const NEXT: Record<State, State[]> = {
   queued: ["building"],
   building: ["waiting", "running"],
   waiting: ["running"],
   running: ["running", "paused", "done"],
   paused: ["paused", "running"],
-  // Grading returns to the state the run ended in (see endGrading).
-  grading: [],
-  done: ["grading"],
+  // Grading returns to the state the run ended in, or first to shutting down (see endGrading).
+  grading: ["done", "stopped", "error", "shutting down"],
+  // Its services are being stopped; then the run is in the state it ended in.
+  "shutting down": ["shutting down", "done", "stopped", "error"],
+  done: ["grading", "shutting down"],
   stopped: ["grading"],
   error: ["grading"],
 };
 
 function allowed(from: State, to: State) {
-  return NEXT[from].includes(to) || (ACTIVE.includes(from) && (to === "stopped" || to === "error"));
+  return NEXT[from].includes(to) || (ACTIVE.includes(from) && ["stopped", "error", "shutting down"].includes(to));
 }
 
 const statusFile = (dir: string) => join(dir, "status.json");
@@ -73,12 +75,16 @@ export function recordProcess(dir: string, pid: number) {
 }
 
 /** A run's state, as the evalh commands see it; undefined for a folder with no status. interrupted:
- *  its process is gone, though the run never recorded how it ended. */
-export function runState(dir: string): (Status & { interrupted?: true }) | undefined {
+ *  its process is gone, though the run never recorded how it ended. gradingInterrupted: the process
+ *  grading it is gone; the run itself had ended. */
+export function runState(dir: string): (Status & { interrupted?: true; gradingInterrupted?: true }) | undefined {
   if (!existsSync(statusFile(dir))) return undefined;
   const status = read(dir);
-  const gone = ACTIVE.includes(status.state) && status.pid !== undefined && !alive(status.pid);
-  return gone ? { ...status, interrupted: true } : status;
+  const gone = status.pid !== undefined && !alive(status.pid);
+  // The run had recorded how it ended, and the services' guard finishes the shutdown.
+  if (gone && status.state === "shutting down" && status.ended) return { ...status, state: status.ended };
+  if (gone && status.state === "grading") return { ...status, gradingInterrupted: true };
+  return gone && ACTIVE.includes(status.state) ? { ...status, interrupted: true } : status;
 }
 
 /** Answer a paused run's question, or stop it from there. */
@@ -104,7 +110,7 @@ export function detachedAsker(dir: string, every = 2000): Asker {
 /** Stop a run (evalh stop): signal its process, or mark it stopped if the process is gone. */
 export function stopRun(dir: string): "asked" | "marked" {
   const status = read(dir);
-  if (FINAL.includes(status.state) || status.state === "grading") throw new Error("the run isn't running");
+  if (!ACTIVE.includes(status.state)) throw new Error("the run isn't running");
   if (status.pid && alive(status.pid)) {
     process.kill(status.pid, "SIGTERM");
     return "asked";
@@ -113,16 +119,32 @@ export function stopRun(dir: string): "asked" | "marked" {
   return "marked";
 }
 
-/** Grading starts: only a run that has ended can be graded. */
+/** Grading starts: only a run that has ended can be graded. That includes one whose process died while
+ *  it was being graded or was shutting down. */
 export function beginGrading(dir: string) {
-  write(dir, { state: "grading" });
+  const current = runState(dir);
+  if (current?.gradingInterrupted && current.ended) write(dir, { state: current.ended });
+  else if (current && FINAL.includes(current.state) && read(dir).state === "shutting down") write(dir, { state: current.ended });
+  write(dir, { state: "grading", pid: process.pid });
 }
 
-/** Grading ends: the run goes back to the state it ended in, with the graders' exit codes. */
-export function endGrading(dir: string, graders: Record<string, number | null>) {
+/** Grading ends: the run goes back to the state it ended in, with the graders' exit codes; or on to
+ *  shutting down, when its own services are still up. */
+export function endGrading(dir: string, graders: Record<string, number | null>, { servicesUp = false } = {}) {
   const ended = read(dir).ended;
   if (!ended) throw new Error("run state: grading a run that never recorded how it ended");
-  writeJson(statusFile(dir), { ...read(dir), state: ended, graders, updated: new Date().toISOString() });
+  writeJson(statusFile(dir), { ...read(dir), state: servicesUp ? "shutting down" : ended, graders, updated: new Date().toISOString() });
+}
+
+/** Wait until a run is no longer shutting down: only then are its services' files complete. Gives up
+ *  after a minute, twice what Docker gives a service to stop. onWait is called once if there is a wait. */
+export async function whenShutDown(dir: string, { limitMs = 60000, everyMs = 500, onWait }: { limitMs?: number; everyMs?: number; onWait?: () => void } = {}) {
+  const until = Date.now() + limitMs;
+  for (let first = true; runState(dir)?.state === "shutting down"; first = false) {
+    if (first) onWait?.();
+    if (Date.now() >= until) throw new Error(`the run's services are still shutting down after ${Math.round(limitMs / 1000)} seconds; try again later`);
+    await new Promise((done) => setTimeout(done, everyMs));
+  }
 }
 
 /** The run's own side of run control. */

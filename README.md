@@ -41,10 +41,11 @@ never overwrites anything that's there:
   auth.json         OAuth logins: evalh login <provider>
   .gitignore        keeps secrets, runs/, cache/ and harness/ out of git, if you make the home a repo
   agents/<name>/    your agent setup: local Dockerfile, template home
+  services/<name>/  services your evaluations need, such as Postgres (compose files)
   evaluations/      your evaluations
   system-prompts/   your system prompt versions, e.g. system-prompts/<agent>/<date>.md
   runs/             run folders
-  cache/            each run's agent home while it runs
+  cache/            each run's agent home while it runs, and the service data that old runs are graded again on
   harness/          evalh itself: agent profiles, the guide prompt (guide.md), the code
 ```
 
@@ -99,9 +100,71 @@ token in another). Runs with API keys can run in parallel.
 | `guide` | `true` (default): the guide model plays the user, following `steps`. `false`: you do. |
 | `steps` | The step sheet for the guide. The general guide prompt is `guide.md` in the harness. |
 | `model` | The agent's model as `provider/model`, with pi-ai's provider name (`openai-codex/gpt-6.1-sol`). The agent's profile translates the provider into the agent's own name. Optional. |
+| `services` | Optional: services the agent needs, by their folder names in `<home>/services/` (see below) |
 | `graders` | Commands run after the conversation ends with done |
 
 `evalh new <eval>` creates the folder; `evalh validate <eval>` checks it.
+
+### Services
+
+An agent that needs something running beside it, such as a database, gets it as a service: a compose
+file in `<home>/services/<name>/compose.yaml`, listed in the evaluation as `"services": ["postgres"]`.
+
+```yaml
+services:
+  postgres:
+    image: postgres:18
+    # As you, so that the run folder's files are yours: readable for grading again, and deletable.
+    user: "${EVALH_UID}:${EVALH_GID}"
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: agent
+      POSTGRES_DB: app
+    volumes:
+      - ${EVALH_DATA}:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: while it sets itself up, Postgres only answers on its socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agent", "-d", "app"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+x-evalh:
+  address: postgres:5432
+  env:
+    DATABASE_URL: postgresql://agent:agent@{host}:{port}/app
+```
+
+`x-evalh` is evalh's part: `address` is the container and port to connect to, and `env` holds the
+connection details as environment variables. evalh fills in `{host}` and `{port}`.
+
+- **Fresh for every run.** Each run starts its own empty copy and waits until its healthcheck passes
+  before starting the agent, so give every service one. Parallel runs don't share anything.
+- **Private network.** The services and the agent's container share a network of their own. The agent
+  still reaches the internet. For the graders, the port is also open on this machine, on `127.0.0.1` only.
+- **Up through grading, then removed**, also when the run is stopped or ends in an error. If evalh itself is
+  killed, a small guard process removes them; after a power cut, the next run with services does.
+- **Data in the run folder.** Mount `${EVALH_DATA}` (it becomes `services/<name>/` in the run folder)
+  where the service keeps its data. `evalh grade <run>` starts the services again on a copy of that
+  data, with the compose file the run used, so grading again never changes the run. It works even if
+  the service's folder has changed or gone since. Right after a run it waits, for up to a minute,
+  until the services have finished shutting down.
+
+Things to know when writing a compose file:
+
+- Set `user: "${EVALH_UID}:${EVALH_GID}"` (you) if the image allows it. Otherwise its files belong to
+  another user: evalh may not be able to grade the run again, or to delete the copies it grades on
+  (it says where they are; delete them with root access).
+- Pin the image at least to a major version: a later Postgres can't open an older one's files.
+- Keep files of your own, such as SQL to load at the start, in the service's folder, which each run
+  saves, and mount them read-only: `./init.sql:/docker-entrypoint-initdb.d/init.sql:ro`.
+- evalh refuses `ports`, `networks`, `container_name` and named volumes, which would clash between
+  runs or keep data outside the run folder, and `include` and `extends`, whose files it doesn't check.
+
+evalh doesn't tell the agent that a service exists: say so in `prompt.md`, for example "A Postgres
+database is available at `$DATABASE_URL`".
+
+The first grading uses the live services, so what a grader writes there stays in the run's data.
 
 ### Graders
 
@@ -113,6 +176,8 @@ A grader is a shell command run from the evaluation folder with:
 | `EVAL_DIR` | The evaluation folder |
 | `GRADE_DIR` | The grader's own folder for any files it writes |
 | `TRANSCRIPT` | The agent's transcript export, trimmed for this grader (see below). Not set when the run has no export |
+| Services' variables | The `env` of each of the run's services, such as `DATABASE_URL`, for connecting from this machine |
+| `SERVICES_NETWORK`, `SERVICES_ENV` | With services: their network, and a file with the variables for connecting inside it. For a grader's own container: `docker run --network "$SERVICES_NETWORK" --env-file "$SERVICES_ENV" ...` |
 
 Its stdout is saved as `grades/<name>/output.txt` and stderr as `grades/<name>/log.txt`. What
 it outputs and how it scores are up to the evaluation. Graders run on the host. A grader that
@@ -206,13 +271,14 @@ send "Pick up where you left off.", another message, or stop.
 ```
 <home>/runs/<eval>/<date>_<time>[_label][-n]/
   run.json           settings, agent image pin, built image id, ACP capabilities
-  status.json        queued / building / waiting / running / paused / grading / done / stopped / error
+  status.json        queued / building / waiting / running / paused / grading / shutting down / done / stopped / error
   log.txt            what happened
   events.jsonl       every ACP message
-  settings/          copies of the prompt, step sheet, guide prompt, local agent setup
+  settings/          copies of the prompt, step sheet, guide prompt, local agent setup, services
+  services/<name>/   each service's data, such as the database files
   workspace/         the agent's files
   agent-session/     the agent's own transcript: its transcript files, at their paths in its home, and its export (transcript.jsonl) if its profile has one
-  grades/<name>/     each grader's output.txt and log.txt, the transcript it was given (transcript.jsonl) and trim-report.txt
+  grades/<name>/     each grader's output.txt and log.txt, the transcript it was given (transcript.jsonl) and trim-report.txt, and services.env if the run had services
 ```
 
 ## Agents
@@ -249,6 +315,14 @@ ENV HERMES_UID=1000 HERMES_GID=1000
 The template home is Hermes's `/opt/data` (config.yaml, SOUL.md, skills, memories). Don't put API
 keys in its `.env`: they would override the ones evalh passes. ACP sessions use Hermes's
 `hermes-acp` toolset; to match production, set `platform_toolsets.acp` in config.yaml.
+
+Hermes's terminal tool sees services' variables such as `DATABASE_URL`, but its `execute_code` tool
+hides them unless the template's config.yaml lists them:
+
+```yaml
+terminal:
+  env_passthrough: [DATABASE_URL]
+```
 
 Hermes can run any provider in its profile's `providers` list: the ones Hermes and pi-ai both have.
 On a ChatGPT subscription use `openai-codex/<model>` after `evalh login openai-codex`; with an API
@@ -306,6 +380,7 @@ image until you prune it, so going back is changing the line back.
 ```bash
 npm run build
 npm test      # no Docker or model calls: uses a fake ACP agent
+npm run test:docker   # services with real Docker and Postgres; no model calls
 ```
 
 ## License

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { answerRun, beginGrading, detachedAsker, endGrading, RunControl, runState, stopRun } from "../src/control.ts";
+import { answerRun, beginGrading, detachedAsker, endGrading, RunControl, runState, stopRun, whenShutDown } from "../src/control.ts";
 
 const runDir = () => mkdtempSync(join(tmpdir(), "evalh-control-"));
 /** A question adapter that answers from a script, in order. */
@@ -38,6 +38,40 @@ test("a run that hasn't ended can't be graded", () => {
   const dir = runDir();
   new RunControl(dir, scripted([])).set({ state: "building" });
   assert.throws(() => beginGrading(dir), /building → grading/);
+});
+
+/** A run whose conversation is over, and whose services are being shut down. */
+function shuttingDown(pid = process.pid) {
+  const dir = runDir();
+  const run = new RunControl(dir, scripted([]));
+  run.set({ state: "building", pid });
+  run.set({ state: "running", turn: 1 });
+  run.set({ state: "shutting down", ended: "done", reason: "the guide answered done" });
+  return { dir, run };
+}
+
+test("a run that is shutting down can't be graded or stopped", () => {
+  const { dir } = shuttingDown();
+  assert.throws(() => beginGrading(dir), /shutting down → grading/);
+  assert.throws(() => stopRun(dir), /isn't running/);
+});
+
+test("waiting for a shutdown ends when it's over, and gives up at the limit", async () => {
+  const { dir, run } = shuttingDown();
+  await assert.rejects(whenShutDown(dir, { limitMs: 30, everyMs: 5 }), /still shutting down/);
+  const over = whenShutDown(dir, { limitMs: 5000, everyMs: 5 });
+  run.set({ state: "done" });
+  await over;
+  beginGrading(dir);
+});
+
+test("a run whose process died while shutting down shows how it ended, and can be graded", async () => {
+  const gone = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" }).stdout.trim();
+  const { dir } = shuttingDown(Number(gone));
+  assert.equal(runState(dir)!.state, "done");
+  await whenShutDown(dir, { limitMs: 30, everyMs: 5 });
+  beginGrading(dir);
+  assert.equal(runState(dir)!.state, "grading");
 });
 
 /** Resolves once the run is paused, checking as often as a person's evalh status could. */

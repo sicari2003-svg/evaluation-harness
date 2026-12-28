@@ -1,6 +1,7 @@
 // An evaluation is a folder with evaluation.json. Its fields are fixed for every run.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadServices, servicesDir } from "./services.ts";
 import { loadTrimRules } from "./trim.ts";
 
 /** trim: a trim file (in the eval folder) for this grader, instead of the evaluation's. */
@@ -24,18 +25,21 @@ export type Evaluation = {
   guideReasoning?: string;
   /** Trim file (in the eval folder) for every grader without its own. None: the default logic. */
   trim?: string;
+  /** Services the agent needs, by their folder names in <home>/services/. */
+  services: string[];
   graders: Grader[];
 };
 
-const KNOWN = new Set(["agent", "prompt", "guide", "steps", "model", "guide_model", "guide_reasoning", "trim", "graders"]);
+const KNOWN = new Set(["agent", "prompt", "guide", "steps", "model", "guide_model", "guide_reasoning", "trim", "services", "graders"]);
 const GRADER_KEYS = new Set(["name", "command", "trim"]);
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** Where a home keeps its evaluations: <home>/evaluations/<name>/. */
 export const evaluationsDir = (home: string) => join(home, "evaluations");
 
-/** Load an evaluation. Returns it with every problem found, so validate can list them all. */
-export function loadEvaluation(home: string, name: string): { evaluation?: Evaluation; problems: string[] } {
+/** Load an evaluation. Returns it with every problem found, so validate can list them all.
+ *  forGrading: its services aren't checked, since grading uses the copies saved with the run. */
+export function loadEvaluation(home: string, name: string, { forGrading = false } = {}): { evaluation?: Evaluation; problems: string[] } {
   const dir = join(evaluationsDir(home), name);
   const file = join(dir, "evaluation.json");
   if (!NAME.test(name)) return { problems: [`"${name}" is not an evaluation name`] };
@@ -89,6 +93,11 @@ export function loadEvaluation(home: string, name: string): { evaluation?: Evalu
   };
   const trim = trimFile(raw.trim, `"trim"`);
 
+  const services = (raw.services ?? []) as string[];
+  if (!Array.isArray(services) || services.some((service) => typeof service !== "string")) problems.push(`"services" must be a list of service names`);
+  else if (new Set(services).size < services.length) problems.push(`"services" lists the same service twice`);
+  else if (!forGrading) problems.push(...loadServices(servicesDir(home), services).problems);
+
   const graders: Grader[] = [];
   if (raw.graders !== undefined && !Array.isArray(raw.graders)) problems.push(`"graders" must be a list`);
   for (const [index, entry] of ((Array.isArray(raw.graders) ? raw.graders : []) as unknown[]).entries()) {
@@ -102,7 +111,7 @@ export function loadEvaluation(home: string, name: string): { evaluation?: Evalu
   }
 
   if (problems.length || !agent || !prompt) return { problems };
-  return { evaluation: { name, dir, agent, prompt, guide: guide as boolean, steps, model, guideModel, guideReasoning, trim, graders }, problems };
+  return { evaluation: { name, dir, agent, prompt, guide: guide as boolean, steps, model, guideModel, guideReasoning, trim, services, graders }, problems };
 }
 
 export function listEvaluations(home: string): string[] {

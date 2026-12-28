@@ -1,6 +1,7 @@
 // Tests that need no Docker and no model calls. Run with: npm test
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { pbkdf2 } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { loadProfile } from "../src/agent.ts";
@@ -450,6 +451,22 @@ test("grader output and failures go to log.txt, also when nobody watches the run
   const log = readFileSync(join(dir, "log.txt"), "utf8");
   assert.match(log, /graded-line/);
   assert.match(log, /grader broken failed \(exit 3\)/);
+});
+
+test("graders' output files are complete when grading ends", async () => {
+  const home = temp();
+  mkdirSync(join(home, "evaluations", "busy"), { recursive: true });
+  writeFileSync(join(home, "evaluations", "busy", "prompt.md"), "hi");
+  writeFileSync(join(home, "evaluations", "busy", "evaluation.json"), JSON.stringify({ agent: "fake", prompt: "prompt.md", guide: false, graders: [{ name: "short", command: "echo graded; echo noted >&2" }] }));
+  const config = loadConfig(home, () => {});
+  const dir = await prepareRun(config, { evaluation: "busy", grade: true, profiles: TEST_PROFILES });
+  // Keep the threads that write files busy while the grader runs, as on a busy machine.
+  const say = (text: string) => {
+    if (text.startsWith("── grader")) for (let n = 0; n < 12; n++) pbkdf2("a", "b", 400000, 64, "sha512", () => {});
+  };
+  await executeRun(config, dir, { say, ask: async () => "done" }, { host: localHost(), profiles: TEST_PROFILES });
+  assert.equal(readFileSync(join(dir, "grades", "short", "output.txt"), "utf8"), "graded\n");
+  assert.equal(readFileSync(join(dir, "grades", "short", "log.txt"), "utf8"), "noted\n");
 });
 
 test("a stop request ends a run that is paused waiting for an answer", { timeout: 15000 }, async () => {
