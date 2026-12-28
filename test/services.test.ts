@@ -92,6 +92,8 @@ function agentHost(steps: string[]) {
 test("a compose file that would share or lose data, or clash between runs, is refused", () => {
   const folder = temp();
   assert.deepEqual(loadService(TEST_SERVICES, "postgres").problems, []);
+  const examples = join(TEST_SERVICES, "..", "..", "examples", "services");
+  for (const example of readdirSync(examples)) assert.deepEqual(loadService(examples, example).problems, [], example);
   writeService(folder, "good", db());
   assert.deepEqual(loadService(folder, "good").service?.dataFolders, ["files"]);
 

@@ -1,0 +1,25 @@
+# An example service: copy this folder to ~/.evalh/services/ and change it to fit your evaluation.
+services:
+  postgres:
+    image: postgres:18
+    # As you, so that the run folder's files are yours: readable for grading again, and deletable.
+    user: "${EVALH_UID}:${EVALH_GID}"
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: agent
+      POSTGRES_DB: app
+    volumes:
+      - ${EVALH_DATA}:/var/lib/postgresql
+      # SQL to run before the agent starts, such as creating users: put init.sql beside this file.
+      # - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      # Over TCP: while it sets itself up, Postgres only answers on its socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agent", "-d", "app"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+x-evalh:
+  address: postgres:5432
+  env:
+    DATABASE_URL: postgresql://agent:agent@{host}:{port}/app

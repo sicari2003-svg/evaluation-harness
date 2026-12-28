@@ -110,32 +110,23 @@ token in another). Runs with API keys can run in parallel.
 An agent that needs something running beside it, such as a database, gets it as a service: a compose
 file in `<home>/services/<name>/compose.yaml`, listed in the evaluation as `"services": ["postgres"]`.
 
-```yaml
-services:
-  postgres:
-    image: postgres:18
-    # As you, so that the run folder's files are yours: readable for grading again, and deletable.
-    user: "${EVALH_UID}:${EVALH_GID}"
-    environment:
-      POSTGRES_USER: agent
-      POSTGRES_PASSWORD: agent
-      POSTGRES_DB: app
-    volumes:
-      - ${EVALH_DATA}:/var/lib/postgresql
-    healthcheck:
-      # Over TCP: while it sets itself up, Postgres only answers on its socket.
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agent", "-d", "app"]
-      interval: 1s
-      timeout: 3s
-      retries: 60
+There is a working Postgres one in [examples/services/postgres](examples/services/postgres/compose.yaml).
+Copy it and change it to fit:
 
+```bash
+cp -R ~/.evalh/harness/examples/services/postgres ~/.evalh/services/
+```
+
+Its last part is evalh's:
+
+```yaml
 x-evalh:
   address: postgres:5432
   env:
     DATABASE_URL: postgresql://agent:agent@{host}:{port}/app
 ```
 
-`x-evalh` is evalh's part: `address` is the container and port to connect to, and `env` holds the
+`address` is the container and port to connect to, and `env` holds the
 connection details as environment variables. evalh fills in `{host}` and `{port}`.
 
 - **Fresh for every run.** Each run starts its own empty copy and waits until its healthcheck passes
